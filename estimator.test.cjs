@@ -13,8 +13,10 @@ test('油猴头部元信息完整且包含跨机自动更新地址', () => {
   const src = fs.readFileSync(SCRIPT_PATH, 'utf8');
   assert.match(src, /@name\s+Steam 市场冷却后出手价预估/);
   assert.match(src, /@namespace\s+chase\.steam-market-cooldown-estimator/);
-  assert.match(src, /@version\s+\d+\.\d+\.\d+/);
+  assert.match(src, /@version\s+0\.2\.0/);
   assert.match(src, /@match\s+https:\/\/steamcommunity\.com\/market\/listings\/\*\/\*/);
+  assert.match(src, /@match\s+https:\/\/smis\.club\/\*/);
+  assert.match(src, /@grant\s+GM_addValueChangeListener/);
   assert.match(
     src,
     /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/chasezhang1999\/steam-market-cooldown-estimator\/main\/steam-market-cooldown-estimator\.user\.js/,
@@ -253,4 +255,122 @@ test('SSR 数据解析（合成结构 + 本地真实 Steam 抓包样本）', () 
     assert.equal(suv.insufficient, true);
     assert.ok(suv.breakeven.buyerPays > 27822);
   }
+});
+
+test('smis.club 挂刀行情解析、LRU 缓存合并、查找与平台排序', () => {
+  const sampleRow = {
+    id: 3,
+    appid: 730,
+    game: 'csgo',
+    cnName: '“医生”罗曼诺夫 | 军刀',
+    hashName: "'The Doctor' Romanov | Sabre",
+    buffId: 774774,
+    uuypId: 822,
+    c5Id: '553486494',
+    igxeId: 651637,
+    steamSellPrice: 66.19,
+    steamBuyPrice: 56.28,
+    buffSellPrice: 46.97,
+    buffSellNum: 821,
+    buffBuyPrice: 44.2,
+    uuypSellPrice: 44.38,
+    uuypSellNum: 1667,
+    uuypBuyPrice: 43.9,
+    c5SellPrice: 45.15,
+    c5SellNum: 1150,
+    c5BuyPrice: 0,
+    igxeSellPrice: 48.82,
+    igxeSellNum: 133,
+    ecoSellPrice: 45.34,
+    ecoSellNum: 1327,
+    updateTime: '2026-12-05 00:08:24',
+  };
+
+  // /api/commodity/exchange
+  const exItems = api.extractSmisItemsFromPayload('/api/commodity/exchange', { code: 200, data: [sampleRow] });
+  assert.equal(exItems.length, 1);
+  assert.equal(exItems[0].hashName, "'The Doctor' Romanov | Sabre");
+  assert.equal(exItems[0].steamSellCny, 66.19);
+
+  // /api/commodity/search
+  const searchItems = api.extractSmisItemsFromPayload('/api/commodity/search', { code: 200, data: { items: [sampleRow] } });
+  assert.equal(searchItems.length, 1);
+
+  // /api/commodity/3
+  const detailItems = api.extractSmisItemsFromPayload('/api/commodity/3', { code: 200, data: sampleRow });
+  assert.equal(detailItems.length, 1);
+
+  // 平台按在售价从低到高排序：悠悠 44.38 < C5 45.15 < ECO 45.34 < BUFF 46.97 < IGXE 48.82
+  const sorted = api.getSortedSmisPlatforms(exItems[0]);
+  assert.deepEqual(
+    sorted.map(p => p.key),
+    ['uuyp', 'c5', 'eco', 'buff', 'igxe'],
+  );
+  assert.match(sorted[0].url, /youpin898\.com.*templateId=822/);
+  assert.match(sorted[3].url, /buff\.163\.com\/goods\/774774/);
+
+  // 缓存合并 + 查找（hashName / 忽略大小写 / cnName）+ LRU 截断
+  const { cache } = api.mergeSmisCache(null, exItems, 2, 1000);
+  assert.ok(api.findSmisRecord(cache, "'The Doctor' Romanov | Sabre", null));
+  assert.ok(api.findSmisRecord(cache, "'the doctor' romanov | sabre", null));
+  assert.ok(api.findSmisRecord(cache, 'unknown_hash', '“医生”罗曼诺夫 | 军刀'));
+
+  const extra1 = api.normalizeSmisItem({ hashName: 'Item A', buffSellPrice: 10 }, 2000);
+  const extra2 = api.normalizeSmisItem({ hashName: 'Item B', buffSellPrice: 20 }, 3000);
+  const res2 = api.mergeSmisCache(cache, [extra1], 2, 2000);
+  const res3 = api.mergeSmisCache(res2.cache, [extra2], 2, 3000);
+  assert.equal(res3.total, 2);
+  assert.equal(api.findSmisRecord(res3.cache, "'The Doctor' Romanov | Sabre", null), null, '最旧缓存应按 LRU 淘汰');
+  assert.ok(api.findSmisRecord(res3.cache, 'Item B', null));
+});
+
+test('挂刀折率计算与跨币种汇率换算（CNY 直算 + USD 隐含汇率）', () => {
+  const cnyCfg = { eCurrency: 23, strSymbol: '¥', bWholeUnitsOnly: false };
+  const usdCfg = { eCurrency: 1, strSymbol: '$', bWholeUnitsOnly: false };
+  const smisRec = { steamSellCny: 80.8, platforms: { buff: { sell: 53.5 } } };
+
+  // CNY 钱包：1:1 无换算
+  const fxCny = api.resolveFxCnyPerWallet(cnyCfg, smisRec, 8080);
+  assert.equal(fxCny.fx, 1);
+  assert.equal(fxCny.implied, false);
+  assert.equal(api.convertCnyToWalletMinor(53.5, fxCny.fx), 5350);
+
+  // USD 钱包：$11.15 对应 ¥80.80 -> 汇率 ≈ 7.2466，¥53.50 -> $7.38
+  const fxUsd = api.resolveFxCnyPerWallet(usdCfg, smisRec, 1115);
+  assert.equal(fxUsd.implied, true);
+  assert.ok(Math.abs(fxUsd.fx - 80.8 / 11.15) < 1e-6);
+  const buyUsdMinor = api.convertCnyToWalletMinor(53.5, fxUsd.fx);
+  assert.equal(buyUsdMinor, 738);
+
+  // 挂刀折率在 CNY 和 USD 钱包下应高度一致（均为 ~0.761 折）
+  const baseDay = 20500;
+  const flatCny = Array.from({ length: 120 }, (_, i) => ({ time: (baseDay + i) * 86400, price_median: 80.8, purchases: 30 }));
+  const flatUsd = Array.from({ length: 120 }, (_, i) => ({ time: (baseDay + i) * 86400, price_median: 11.15, purchases: 30 }));
+
+  const estCny = api.estimateCooldownExit({
+    rawPrices: flatCny,
+    orderbook: { amtMinSellOrder: 8080, amtMaxBuyOrder: 7000 },
+    customBuyMinor: 5350,
+    cooldownDays: 7,
+    currencyCfg: cnyCfg,
+  });
+  const estUsd = api.estimateCooldownExit({
+    rawPrices: flatUsd,
+    orderbook: { amtMinSellOrder: 1115, amtMaxBuyOrder: 966 },
+    customBuyMinor: buyUsdMinor,
+    cooldownDays: 7,
+    currencyCfg: usdCfg,
+  });
+
+  assert.ok(Math.abs(estCny.staticRatio - 5350 / 7027) < 0.002);
+  assert.ok(Math.abs(estCny.scenarios.p50.discountRatio - estUsd.scenarios.p50.discountRatio) < 0.003);
+
+  // 北京时间更新时间相对时长解析
+  const nowMs = Date.parse('2026-12-05T00:15:24+08:00');
+  const fresh = api.formatRelativeAge('2026-12-05 00:08:24', 0, nowMs);
+  assert.equal(fresh.text, '7分钟前');
+  assert.equal(fresh.stale, false);
+  const stale = api.formatRelativeAge('2026-12-04 22:08:24', 0, nowMs);
+  assert.equal(stale.text, '2小时前');
+  assert.equal(stale.stale, true);
 });
