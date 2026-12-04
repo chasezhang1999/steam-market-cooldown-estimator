@@ -1,0 +1,2076 @@
+// ==UserScript==
+// @name         Steam 市场冷却后出手价预估
+// @namespace    chase.steam-market-cooldown-estimator
+// @version      0.1.0
+// @description  在 Steam 社区市场物品页嵌入紧凑估算面板：基于历史 N 天滚动收益分位数与实时盘口，估算买入过完冷却期后的保守/中性/乐观出手价、扣税净到手价、预计盈亏及保本挂单价。
+// @author       Chase
+// @license      MIT
+// @match        https://steamcommunity.com/market/listings/*/*
+// @icon         https://steamcommunity.com/favicon.ico
+// @updateURL    https://raw.githubusercontent.com/chasezhang1999/steam-market-cooldown-estimator/main/steam-market-cooldown-estimator.user.js
+// @downloadURL  https://raw.githubusercontent.com/chasezhang1999/steam-market-cooldown-estimator/main/steam-market-cooldown-estimator.user.js
+// @run-at       document-start
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @noframes
+// ==/UserScript==
+
+/*
+ * 模块结构：
+ *   1. Steam 精确手续费与货币格式化（与新版 Steam 市场前端一致）
+ *   2. 历史成交聚合与冷却期出手价统计模型（指数加权实证分位数）
+ *   3. Steam 新版 SSR 数据读取 + fetch/history 无感拦截（切磨损/实时盘口自动同步）
+ *   4. Shadow DOM 紧凑面板渲染与挂载（增量更新，不抢输入焦点）
+ */
+
+(function () {
+  'use strict';
+
+  const IS_NODE_TEST = typeof module !== 'undefined' && typeof module.exports === 'object' && typeof window === 'undefined';
+  const PAGE_WIN = IS_NODE_TEST ? null : (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
+
+  if (!IS_NODE_TEST && PAGE_WIN.top !== PAGE_WIN.self) return;
+
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '0.1.0';
+  const STORAGE_KEY = 'smce_prefs_v1';
+  const ACTION_HEADER = 'x-valve-request-type';
+  const DEFAULT_STEAM_FEE = 0.05;
+  const DEFAULT_PUBLISHER_FEE = 0.10;
+  const COOLDOWN_PRESETS = [7, 8, 14, 30];
+  const FEE_EPS = 1e-5;
+
+  /* ========================= 1. Steam 精确手续费与格式化 ========================= */
+
+  function roundToIncrement(value, increment, ceilMode) {
+    if (increment <= 1) return Math.max(value, 1);
+    const ratio = value / increment;
+    const sign = ratio < 0 ? -1 : 1;
+    const abs = Math.abs(ratio);
+    const rounded = sign * (ceilMode ? Math.ceil(abs) : Math.floor(abs + 0.5)) * increment;
+    return Math.max(rounded, increment);
+  }
+
+  function clampStep(value, floor, increment, ceilMode) {
+    if (value <= floor) return floor;
+    return roundToIncrement(value, increment, ceilMode);
+  }
+
+  function getCurrencyStep(currencyCfg) {
+    const whole = Boolean(currencyCfg?.bWholeUnitsOnly);
+    return {
+      floor: whole ? 100 : 1,
+      increment: whole ? 100 : 1,
+    };
+  }
+
+  /**
+   * 已知卖家净到手金额（分），算买家需支付的挂单总价（分）。
+   * 对应 Steam 市场前端 Cgz1jbTQ.js 中的 z()。
+   */
+  function calcSteamBuyerPrice(sellerNetMinor, publisherFeePct = DEFAULT_PUBLISHER_FEE, steamFeePct = DEFAULT_STEAM_FEE, step = { floor: 1, increment: 1 }) {
+    const { floor, increment } = step;
+    if (!Number.isFinite(sellerNetMinor) || sellerNetMinor <= 0) {
+      return { sellerNet: 0, steamFee: 0, publisherFee: 0, buyerPays: 0 };
+    }
+    const base = clampStep(Math.round(sellerNetMinor), floor, increment, true);
+    const pubFee = publisherFeePct > FEE_EPS ? clampStep(Math.trunc(base * publisherFeePct), floor, increment, false) : 0;
+    const steamFee = steamFeePct > FEE_EPS ? clampStep(Math.trunc(base * steamFeePct), floor, increment, false) : 0;
+    return {
+      sellerNet: base,
+      steamFee,
+      publisherFee: pubFee,
+      buyerPays: base + steamFee + pubFee,
+    };
+  }
+
+  /**
+   * 已知市场挂单价 / 买家支付价（分），反算卖家实际净到手金额（分）。
+   * 对应 Steam 市场前端 Cgz1jbTQ.js 中的 Fe()。
+   */
+  function calcSteamSellerNet(buyerPaysMinor, publisherFeePct = DEFAULT_PUBLISHER_FEE, steamFeePct = DEFAULT_STEAM_FEE, step = { floor: 1, increment: 1 }) {
+    const { floor, increment } = step;
+    if (!Number.isFinite(buyerPaysMinor) || buyerPaysMinor <= 0) {
+      return { sellerNet: 0, steamFee: 0, publisherFee: 0, buyerPays: 0 };
+    }
+    const target = Math.round(buyerPaysMinor);
+    const minFees = (steamFeePct > FEE_EPS ? floor : 0) + (publisherFeePct > FEE_EPS ? floor : 0);
+    if (target <= floor + minFees) {
+      return calcSteamBuyerPrice(floor, publisherFeePct, steamFeePct, step);
+    }
+    const maxBase = target - minFees;
+    const estBase = Math.min(Math.trunc(target / (1 + steamFeePct + publisherFeePct)), maxBase);
+    let res = calcSteamBuyerPrice(Math.max(floor, estBase), publisherFeePct, steamFeePct, step);
+
+    for (let i = 0; i < 4 && res.buyerPays !== target; i++) {
+      if (res.buyerPays < target) {
+        const next = calcSteamBuyerPrice(res.sellerNet + increment, publisherFeePct, steamFeePct, step);
+        if (next.buyerPays > target) break;
+        res = next;
+      } else {
+        if (res.sellerNet - increment < floor) break;
+        res = calcSteamBuyerPrice(res.sellerNet - increment, publisherFeePct, steamFeePct, step);
+      }
+    }
+    return res.sellerNet < floor ? calcSteamBuyerPrice(floor, publisherFeePct, steamFeePct, step) : res;
+  }
+
+  /**
+   * 保本挂单价：买入花费 buyMinor（分），在 Steam 市场挂多少钱卖出才能净到手 >= buyMinor。
+   */
+  function calcBreakevenListing(buyMinor, publisherFeePct = DEFAULT_PUBLISHER_FEE, steamFeePct = DEFAULT_STEAM_FEE, step = { floor: 1, increment: 1 }) {
+    if (!Number.isFinite(buyMinor) || buyMinor <= 0) {
+      return { sellerNet: 0, steamFee: 0, publisherFee: 0, buyerPays: 0 };
+    }
+    return calcSteamBuyerPrice(Math.round(buyMinor), publisherFeePct, steamFeePct, step);
+  }
+
+  function formatMoneyMinor(minor, currencyCfg) {
+    if (!Number.isFinite(minor)) return '--';
+    const cfg = currencyCfg || {
+      strSymbol: '$',
+      bSuffixSymbol: false,
+      bSpaceForSymbol: false,
+      bWholeUnitsOnly: false,
+      strDecimalSymbol: '.',
+      strThousandsSeparator: ',',
+    };
+    const neg = minor < 0;
+    const absMajor = Math.abs(minor) / 100;
+    const fixed = cfg.bWholeUnitsOnly ? Math.round(absMajor).toString() : absMajor.toFixed(2);
+    const parts = fixed.split('.');
+    const intPart = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, cfg.strThousandsSeparator || ',');
+    const numStr = parts.length > 1 ? `${intPart}${cfg.strDecimalSymbol || '.'}${parts[1]}` : intPart;
+    const space = cfg.bSpaceForSymbol ? ' ' : '';
+    const sym = cfg.strSymbol || '$';
+    const core = cfg.bSuffixSymbol ? `${numStr}${space}${sym}` : `${sym}${space}${numStr}`;
+    return neg ? `-${core}` : core;
+  }
+
+  function formatSignedMoneyMinor(minor, currencyCfg) {
+    if (!Number.isFinite(minor)) return '--';
+    const formatted = formatMoneyMinor(Math.abs(minor), currencyCfg);
+    if (minor > 0) return `+${formatted}`;
+    if (minor < 0) return `-${formatted}`;
+    return formatted;
+  }
+
+  function formatPct(ratio, signed = true) {
+    if (!Number.isFinite(ratio)) return '--';
+    const val = (ratio * 100).toFixed(1);
+    if (signed && ratio > 0) return `+${val}%`;
+    return `${val}%`;
+  }
+
+  function parseUserPriceToMinor(text, currencyCfg) {
+    if (text == null) return null;
+    const cleaned = String(text)
+      .replace(/[^\d.,-]/g, '')
+      .trim();
+    if (!cleaned) return null;
+    const dec = currencyCfg?.strDecimalSymbol || '.';
+    let normalized = cleaned;
+    if (dec === ',' && cleaned.includes(',') && !cleaned.includes('.')) {
+      normalized = cleaned.replace(',', '.');
+    } else {
+      normalized = cleaned.replace(/,/g, '');
+    }
+    const num = Number.parseFloat(normalized);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return Math.round(num * 100);
+  }
+
+  /* ========================= 2. 历史成交聚合与统计预估模型 ========================= */
+
+  /**
+   * 将 Steam 原始 pricehistory（远期按日、近 30 天按小时）聚合成按 UTC 自然日排序的日线序列。
+   * 对低成交量的极端错价点做温和去噪，避免单笔异常成交拉偏分位数。
+   */
+  function buildDailySeries(rawPrices) {
+    if (!Array.isArray(rawPrices) || rawPrices.length === 0) return [];
+    const byDay = new Map();
+    for (let i = 0; i < rawPrices.length; i++) {
+      const pt = rawPrices[i];
+      const t = Number(pt?.time);
+      const px = Number(pt?.price_median);
+      const vol = Math.max(1, Number.parseInt(pt?.purchases, 10) || 0);
+      if (!Number.isFinite(t) || t <= 0 || !Number.isFinite(px) || px <= 0) continue;
+      const day = Math.floor(t / 86400);
+      let bucket = byDay.get(day);
+      if (!bucket) {
+        bucket = { sumPV: 0, vol: 0, maxT: t };
+        byDay.set(day, bucket);
+      }
+      bucket.sumPV += px * vol;
+      bucket.vol += vol;
+      if (t > bucket.maxT) bucket.maxT = t;
+    }
+
+    const days = Array.from(byDay.keys()).sort((a, b) => a - b);
+    const series = days.map(day => {
+      const b = byDay.get(day);
+      return { day, price: b.sumPV / b.vol, vol: b.vol, maxT: b.maxT };
+    });
+
+    // 仅对极低量（<=2）且相对前后相邻日偏离超过 2.5 倍的孤立毛刺做中值抑制
+    for (let i = 1; i < series.length - 1; i++) {
+      const cur = series[i];
+      if (cur.vol > 2) continue;
+      const prev = series[i - 1].price;
+      const next = series[i + 1].price;
+      const neighborMid = (prev + next) / 2;
+      if (neighborMid > 0 && (cur.price > neighborMid * 2.5 || cur.price < neighborMid * 0.4)) {
+        cur.price = neighborMid;
+      }
+    }
+    return series;
+  }
+
+  function computeRecentVwap(rawPrices, hours) {
+    if (!Array.isArray(rawPrices) || rawPrices.length === 0) return null;
+    let latestT = 0;
+    for (let i = rawPrices.length - 1; i >= 0; i--) {
+      const t = Number(rawPrices[i]?.time);
+      if (Number.isFinite(t) && t > latestT) latestT = t;
+    }
+    if (!latestT) return null;
+    const cutoff = latestT - hours * 3600;
+    let sumPV = 0;
+    let sumV = 0;
+    for (let i = rawPrices.length - 1; i >= 0; i--) {
+      const pt = rawPrices[i];
+      const t = Number(pt?.time);
+      const px = Number(pt?.price_median);
+      const vol = Math.max(1, Number.parseInt(pt?.purchases, 10) || 0);
+      if (!Number.isFinite(t) || t < cutoff) continue;
+      if (!Number.isFinite(px) || px <= 0) continue;
+      sumPV += px * vol;
+      sumV += vol;
+    }
+    return sumV > 0 ? { vwap: sumPV / sumV, volume: sumV } : null;
+  }
+
+  function weightedQuantile(values, weights, q) {
+    if (values.length === 0) return 0;
+    const pairs = values.map((v, idx) => [v, weights[idx]]).sort((a, b) => a[0] - b[0]);
+    let total = 0;
+    for (let i = 0; i < pairs.length; i++) total += pairs[i][1];
+    if (total <= 0) return pairs[Math.floor(pairs.length / 2)][0];
+    const target = q * total;
+    let cum = 0;
+    for (let i = 0; i < pairs.length; i++) {
+      const [v, w] = pairs[i];
+      cum += w;
+      if (cum >= target) {
+        if (i === 0) return v;
+        const [prevV] = pairs[i - 1];
+        const prevCum = cum - w;
+        const frac = w > 0 ? (target - prevCum) / w : 0;
+        return prevV + frac * (v - prevV);
+      }
+    }
+    return pairs[pairs.length - 1][0];
+  }
+
+  function weightedProbAtLeast(values, weights, threshold) {
+    let total = 0;
+    let hit = 0;
+    for (let i = 0; i < values.length; i++) {
+      const w = weights[i];
+      total += w;
+      if (values[i] >= threshold) hit += w;
+    }
+    return total > 0 ? hit / total : null;
+  }
+
+  function collectHorizonReturns(daily, H, lookbackDays, halfLifeDays) {
+    if (daily.length < 3) return { rets: [], wts: [] };
+    const latestDay = daily[daily.length - 1].day;
+    const minStartDay = lookbackDays > 0 ? latestDay - lookbackDays - H : -Infinity;
+    const byDay = new Map();
+    for (let i = 0; i < daily.length; i++) byDay.set(daily[i].day, daily[i].price);
+
+    const rets = [];
+    const wts = [];
+    const ln2 = Math.LN2;
+    for (let i = 0; i < daily.length; i++) {
+      const { day: d0, price: p0 } = daily[i];
+      if (d0 < minStartDay || d0 + H > latestDay || p0 <= 0) continue;
+
+      let targetDay = d0 + H;
+      let pTarget = byDay.get(targetDay);
+      let actualSpan = H;
+      // 稀疏饰品若恰好第 H 天无成交，容许 ±1 天并按时间比例微调对数收益
+      if (!pTarget) {
+        if (byDay.has(targetDay - 1) && H > 1) {
+          targetDay -= 1;
+          pTarget = byDay.get(targetDay);
+          actualSpan = H - 1;
+        } else if (byDay.has(targetDay + 1) && targetDay + 1 <= latestDay) {
+          targetDay += 1;
+          pTarget = byDay.get(targetDay);
+          actualSpan = H + 1;
+        }
+      }
+      if (!pTarget || pTarget <= 0) continue;
+
+      const rawLogRet = Math.log(pTarget / p0);
+      const scaledRet = actualSpan === H ? rawLogRet : rawLogRet * (H / actualSpan);
+      const age = Math.max(0, latestDay - targetDay);
+      const weight = Math.exp((-ln2 * age) / halfLifeDays);
+      rets.push(scaledRet);
+      wts.push(weight);
+    }
+    return { rets, wts };
+  }
+
+  /**
+   * 核心估算入口：结合历史 H 天滚动收益分位数 + 盘口深度 + Steam 精确手续费，
+   * 输出保守(P25) / 中性(P50) / 乐观(P75) 及 P10/P90 区间、扣税净到手、预计盈亏、保本价与历史回本率。
+   */
+  function estimateCooldownExit(params) {
+    const {
+      rawPrices = [],
+      orderbook = null,
+      bucketMinPriceMinor = null,
+      cooldownDays = 7,
+      customBuyMinor = null,
+      exitMode = 'sell', // 'sell' | 'instant'
+      publisherFeePct = DEFAULT_PUBLISHER_FEE,
+      steamFeePct = DEFAULT_STEAM_FEE,
+      currencyCfg = null,
+      nowMs = Date.now(),
+    } = params || {};
+
+    const H = Math.max(1, Math.round(Number(cooldownDays) || 7));
+    const step = getCurrencyStep(currencyCfg);
+    const daily = buildDailySeries(rawPrices);
+    const vwap24h = computeRecentVwap(rawPrices, 24);
+    const vwap7d = computeRecentVwap(rawPrices, 24 * 7);
+    const vwap30d = computeRecentVwap(rawPrices, 24 * 30);
+
+    const minSellMinor =
+      Number(orderbook?.amtMinSellOrder) > 0
+        ? Math.round(Number(orderbook.amtMinSellOrder))
+        : Number(bucketMinPriceMinor) > 0
+          ? Math.round(Number(bucketMinPriceMinor))
+          : vwap24h?.vwap > 0
+            ? Math.round(vwap24h.vwap * 100)
+            : daily.length > 0
+              ? Math.round(daily[daily.length - 1].price * 100)
+              : null;
+
+    const maxBuyMinor = Number(orderbook?.amtMaxBuyOrder) > 0 ? Math.round(Number(orderbook.amtMaxBuyOrder)) : null;
+    const quickBuyOrderMinor = maxBuyMinor ? maxBuyMinor + step.increment : null;
+
+    // 挂卖基准价：正常情况下紧贴当前最低卖价；若冷门饰品卖一远偏离近 7 天真实成交价，回退至近 7 天 VWAP 并标示异常
+    const refRecentMajor = vwap7d?.vwap || vwap30d?.vwap || (daily.length > 0 ? daily[daily.length - 1].price : null);
+    let anchorSellMinor = minSellMinor;
+    let askDiverged = false;
+    if (minSellMinor && refRecentMajor && refRecentMajor > 0) {
+      const ratio = minSellMinor / 100 / refRecentMajor;
+      if (ratio > 1.45 || ratio < 0.6) {
+        askDiverged = true;
+        anchorSellMinor = Math.max(step.floor, Math.round(refRecentMajor * 100));
+      }
+    }
+
+    const spreadRatio =
+      minSellMinor && maxBuyMinor && minSellMinor > 0 ? Math.max(0, (minSellMinor - maxBuyMinor) / minSellMinor) : null;
+    const instantFactor =
+      maxBuyMinor && anchorSellMinor && anchorSellMinor > 0 ? Math.min(1, maxBuyMinor / anchorSellMinor) : 1;
+
+    const activeBuyMinor = customBuyMinor && customBuyMinor > 0 ? Math.round(customBuyMinor) : minSellMinor;
+    const exitAnchorMinor =
+      exitMode === 'instant' && maxBuyMinor
+        ? Math.max(step.floor, Math.round((anchorSellMinor || minSellMinor || 0) * instantFactor))
+        : anchorSellMinor;
+
+    // 30 天日均成交量（用于提示流动性）
+    let avgDailyVol30d = 0;
+    if (daily.length > 0) {
+      const latestDay = daily[daily.length - 1].day;
+      let sumVol = 0;
+      for (let i = daily.length - 1; i >= 0; i--) {
+        if (latestDay - daily[i].day < 30) sumVol += daily[i].vol;
+        else break;
+      }
+      const span = Math.min(30, Math.max(1, latestDay - daily[0].day + 1));
+      avgDailyVol30d = sumVol / span;
+    }
+
+    // 窗口自适应：优先近 max(180, 10H) 天；样本不足则依次扩展至 365 天 / 全量历史
+    const baseLookback = Math.max(180, H * 10);
+    const halfLife = Math.max(60, H * 4);
+    let usedWindowDays = baseLookback;
+    let dist = collectHorizonReturns(daily, H, baseLookback, halfLife);
+    if (dist.rets.length < 15) {
+      usedWindowDays = Math.max(365, baseLookback);
+      dist = collectHorizonReturns(daily, H, usedWindowDays, Math.max(90, halfLife));
+    }
+    if (dist.rets.length < 15) {
+      usedWindowDays = 0; // 全量历史
+      dist = collectHorizonReturns(daily, H, 0, Math.max(120, halfLife));
+    }
+
+    const breakeven = activeBuyMinor ? calcBreakevenListing(activeBuyMinor, publisherFeePct, steamFeePct, step) : null;
+    const breakevenGainPct =
+      breakeven && activeBuyMinor > 0 ? (breakeven.buyerPays - activeBuyMinor) / activeBuyMinor : null;
+
+    const unlockDate = new Date(nowMs + H * 86400 * 1000);
+    const baseSummary = {
+      cooldownDays: H,
+      unlockDate,
+      exitMode,
+      minSellMinor,
+      maxBuyMinor,
+      quickBuyOrderMinor,
+      anchorSellMinor,
+      exitAnchorMinor,
+      activeBuyMinor,
+      askDiverged,
+      spreadRatio,
+      instantFactor,
+      vwap24hMinor: vwap24h?.vwap ? Math.round(vwap24h.vwap * 100) : null,
+      vwap7dMinor: vwap7d?.vwap ? Math.round(vwap7d.vwap * 100) : null,
+      vwap30dMinor: vwap30d?.vwap ? Math.round(vwap30d.vwap * 100) : null,
+      avgDailyVol30d,
+      sampleCount: dist.rets.length,
+      usedWindowDays,
+      publisherFeePct,
+      steamFeePct,
+      breakeven,
+      breakevenGainPct,
+      insufficient: dist.rets.length < 8 || !exitAnchorMinor,
+    };
+
+    if (baseSummary.insufficient) {
+      return { ...baseSummary, scenarios: null, breakevenProb: null };
+    }
+
+    const q10 = weightedQuantile(dist.rets, dist.wts, 0.10);
+    const q25 = weightedQuantile(dist.rets, dist.wts, 0.25);
+    const q50 = weightedQuantile(dist.rets, dist.wts, 0.50);
+    const q75 = weightedQuantile(dist.rets, dist.wts, 0.75);
+    const q90 = weightedQuantile(dist.rets, dist.wts, 0.90);
+
+    const buildScenario = (key, label, logRet) => {
+      const rawMinor = Math.max(step.floor, Math.round(exitAnchorMinor * Math.exp(logRet)));
+      const listMinor = clampStep(rawMinor, step.floor, step.increment, false);
+      const feeInfo = calcSteamSellerNet(listMinor, publisherFeePct, steamFeePct, step);
+      const netMinor = feeInfo.sellerNet;
+      const profitMinor = activeBuyMinor ? netMinor - activeBuyMinor : null;
+      const profitPct = activeBuyMinor > 0 ? profitMinor / activeBuyMinor : null;
+      const vsCurrentPct = anchorSellMinor > 0 ? (listMinor - anchorSellMinor) / anchorSellMinor : null;
+      return {
+        key,
+        label,
+        logRet,
+        returnPct: Math.exp(logRet) - 1,
+        listMinor,
+        netMinor,
+        steamFee: feeInfo.steamFee,
+        publisherFee: feeInfo.publisherFee,
+        profitMinor,
+        profitPct,
+        vsCurrentPct,
+      };
+    };
+
+    const scenarios = {
+      p10: buildScenario('p10', '极端悲观', q10),
+      p25: buildScenario('p25', '保守 (P25)', q25),
+      p50: buildScenario('p50', '中性预估 (P50)', q50),
+      p75: buildScenario('p75', '乐观 (P75)', q75),
+      p90: buildScenario('p90', '极端乐观', q90),
+    };
+
+    let breakevenProb = null;
+    if (breakeven && breakeven.buyerPays > 0 && exitAnchorMinor > 0) {
+      const reqLogRet = Math.log(breakeven.buyerPays / exitAnchorMinor);
+      breakevenProb = weightedProbAtLeast(dist.rets, dist.wts, reqLogRet);
+    }
+
+    return {
+      ...baseSummary,
+      scenarios,
+      breakevenProb,
+    };
+  }
+
+  /* ========================= 3. SSR 数据解析（含纯函数导出供测试） ========================= */
+
+  function parseSsrPayload(ssrObj) {
+    const out = {
+      appid: null,
+      itemNameSlug: null,
+      currencyCfg: null,
+      bCommodity: false,
+      buckets: [],
+      initialSelectedBucketID: null,
+      initialFallbackBucketID: null,
+      publisherFeePct: null,
+      priceHistories: new Map(),
+      orderbooks: new Map(),
+      descriptions: new Map(),
+    };
+    if (!ssrObj) return out;
+
+    const loaderData = Array.isArray(ssrObj.loaderData) ? ssrObj.loaderData : [];
+    for (let i = 0; i < loaderData.length; i++) {
+      let item = loaderData[i];
+      if (typeof item === 'string') {
+        try {
+          item = JSON.parse(item);
+        } catch {
+          continue;
+        }
+      }
+      if (!item || typeof item !== 'object') continue;
+      if (item.filterConfig?.currency) {
+        out.currencyCfg = item.filterConfig.currency;
+      }
+      if (Array.isArray(item.buckets)) {
+        out.appid = Number(item.appid) || out.appid;
+        out.buckets = item.buckets;
+        out.bCommodity = Boolean(item.bCommodity);
+        out.initialSelectedBucketID = item.initialSelectedBucketID || null;
+        out.initialFallbackBucketID = item.initialFallbackBucketID || null;
+        out.itemNameSlug = item.listingQuery?.strItemName || null;
+      }
+    }
+
+    let qd = ssrObj.renderContext?.queryData;
+    if (typeof qd === 'string') {
+      try {
+        qd = JSON.parse(qd);
+      } catch {
+        qd = null;
+      }
+    }
+    const queries = Array.isArray(qd?.queries) ? qd.queries : [];
+    for (let i = 0; i < queries.length; i++) {
+      const q = queries[i];
+      const qk = q?.queryKey;
+      const qdata = q?.state?.data;
+      if (!Array.isArray(qk) || !qdata) continue;
+
+      if (qk[0] === 'market' && qk[1] === 'pricehistory' && qk[3] && Array.isArray(qdata.prices)) {
+        out.appid = out.appid || Number(qk[2]) || null;
+        out.priceHistories.set(String(qk[3]), qdata);
+      } else if (qk[0] === 'market' && qk[1] === 'orderbook' && qk[3]) {
+        out.appid = out.appid || Number(qk[2]) || null;
+        out.orderbooks.set(String(qk[3]), qdata);
+      } else if (qk[0] === 'market' && qk[1] === 'description' && qk[3] && typeof qk[3] === 'string') {
+        out.descriptions.set(String(qk[3]), qdata);
+      } else if (qk[0] === 'market_item_search' && Array.isArray(qdata.pages)) {
+        const firstListing = qdata.pages[0]?.listings?.[0];
+        if (firstListing && Number.isFinite(Number(firstListing.publisherFeePct))) {
+          out.publisherFeePct = Math.round(Number(firstListing.publisherFeePct) * 1000) / 1000;
+        }
+      }
+    }
+    return out;
+  }
+
+  function resolveBucketCooldownDays(description, appid) {
+    const mRes = Number(description?.market_marketable_restriction);
+    if (Number.isFinite(mRes) && mRes > 0) return Math.round(mRes);
+    const tRes = Number(description?.market_tradable_restriction);
+    if (Number.isFinite(tRes) && tRes > 0) return Math.round(tRes);
+    return Number(appid) === 730 ? 7 : 7;
+  }
+
+  function parseRouteFromPath(pathname) {
+    const m = /^\/market\/listings\/(\d+)\/([^/?#]+)(?:\/([^/?#]+))?/.exec(pathname || '');
+    if (!m) return null;
+    const decode = s => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    };
+    return {
+      appid: Number(m[1]),
+      itemSlug: decode(m[2]),
+      bucketParam: m[3] ? decode(m[3]) : null,
+    };
+  }
+
+  if (IS_NODE_TEST) {
+    module.exports = {
+      calcSteamBuyerPrice,
+      calcSteamSellerNet,
+      calcBreakevenListing,
+      formatMoneyMinor,
+      formatSignedMoneyMinor,
+      formatPct,
+      parseUserPriceToMinor,
+      buildDailySeries,
+      computeRecentVwap,
+      weightedQuantile,
+      estimateCooldownExit,
+      parseSsrPayload,
+      resolveBucketCooldownDays,
+      parseRouteFromPath,
+    };
+    return;
+  }
+
+  /* ========================= 4. 浏览器运行时状态与无感拦截 ========================= */
+
+  if (typeof PAGE_WIN.__smceTeardown === 'function') {
+    try {
+      PAGE_WIN.__smceTeardown();
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  function loadPrefs() {
+    const fallback = { collapsed: false, exitMode: 'sell', customCooldown: null };
+    try {
+      if (typeof GM_getValue === 'function') {
+        const saved = GM_getValue(STORAGE_KEY, null);
+        if (saved && typeof saved === 'object') return { ...fallback, ...saved };
+      }
+    } catch {
+      /* 忽略 */
+    }
+    return fallback;
+  }
+
+  function savePrefs(patch) {
+    Object.assign(prefs, patch);
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(STORAGE_KEY, prefs);
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  const prefs = loadPrefs();
+  const state = {
+    routeKey: '',
+    appid: null,
+    currencyCfg: null,
+    publisherFeePct: DEFAULT_PUBLISHER_FEE,
+    buckets: [],
+    activeBucketId: null,
+    manualBucketOverride: null,
+    lastSeenHistBucket: null,
+    lastSeenDomBucket: null,
+    cooldownDays: 7,
+    userTouchedCooldown: false,
+    exitMode: prefs.exitMode === 'instant' ? 'instant' : 'sell',
+    collapsed: Boolean(prefs.collapsed),
+    customBuyMinor: null,
+    customBuySource: 'auto', // 'auto' | 'buyorder' | 'manual'
+    priceHistories: new Map(),
+    orderbooks: new Map(),
+    descriptions: new Map(),
+    inFlight: new Set(),
+    loadingBucket: false,
+    ssrHydrated: false,
+  };
+
+  let uiRefs = null;
+  let renderTimer = null;
+  let mountObserver = null;
+  let pollTimer = null;
+  const origFetch = PAGE_WIN.fetch ? PAGE_WIN.fetch.bind(PAGE_WIN) : null;
+
+  function scheduleRender(delay = 30) {
+    if (renderTimer) clearTimeout(renderTimer);
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      syncActiveBucketFromContext();
+      ensureMounted();
+      renderPanel();
+    }, delay);
+  }
+
+  function ingestQueryActionResponse(urlStr, payload) {
+    if (!payload || typeof payload !== 'object') return;
+    let url;
+    try {
+      url = new URL(urlStr, PAGE_WIN.location.href);
+    } catch {
+      return;
+    }
+    const q = url.searchParams.get('q');
+    const qpRaw = url.searchParams.get('qp');
+    if (!q || !qpRaw) return;
+    let qp;
+    try {
+      qp = JSON.parse(qpRaw);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(qp)) return;
+
+    if (url.pathname === '/market/orderbook' && q === 'Load' && qp.length >= 2) {
+      const bucketId = String(qp[1]);
+      const bookData = payload?.data?.data || payload?.data;
+      if (bookData && (bookData.amtMinSellOrder != null || bookData.amtMaxBuyOrder != null)) {
+        state.orderbooks.set(bucketId, bookData);
+        if (!state.manualBucketOverride && state.buckets.some(b => b.bucket_id === bucketId) && bucketId !== state.activeBucketId) {
+          switchBucket(bucketId, false);
+        } else if (bucketId === state.activeBucketId) {
+          scheduleRender(20);
+        }
+      }
+    } else if (url.pathname === '/market/actions' && q === 'QueryPriceHistory' && qp.length >= 2) {
+      const bucketId = String(qp[1]);
+      const ph = payload?.data;
+      if (ph && Array.isArray(ph.prices)) {
+        state.priceHistories.set(bucketId, ph);
+        if (bucketId === state.activeBucketId) scheduleRender(20);
+      }
+    } else if (url.pathname === '/market/actions' && q === 'QueryDescription' && qp.length >= 2) {
+      const bucketId = String(qp[1]);
+      const desc = payload?.data;
+      if (desc && typeof desc === 'object') {
+        state.descriptions.set(bucketId, desc);
+        if (bucketId === state.activeBucketId) scheduleRender(20);
+      }
+    } else if (url.pathname === '/market/actions' && q === 'QueryListingsForItem') {
+      const first = payload?.data?.listings?.[0];
+      if (first && Number.isFinite(Number(first.publisherFeePct))) {
+        state.publisherFeePct = Math.round(Number(first.publisherFeePct) * 1000) / 1000;
+      }
+    }
+  }
+
+  function installNetworkAndHistoryHooks() {
+    if (origFetch && !PAGE_WIN.__smceFetchHooked) {
+      PAGE_WIN.__smceFetchHooked = true;
+      PAGE_WIN.fetch = function smceWrappedFetch(input, init) {
+        const urlStr = typeof input === 'string' ? input : input?.url || '';
+        const promise = origFetch(input, init);
+        if (urlStr && (urlStr.includes('/market/orderbook') || urlStr.includes('/market/actions'))) {
+          promise
+            .then(resp => {
+              if (!resp || !resp.ok) return;
+              resp
+                .clone()
+                .json()
+                .then(json => ingestQueryActionResponse(urlStr, json))
+                .catch(() => {});
+            })
+            .catch(() => {});
+        }
+        return promise;
+      };
+    }
+
+    const wrapHistory = method => {
+      const orig = PAGE_WIN.history?.[method];
+      if (typeof orig !== 'function' || orig.__smceWrapped) return;
+      const wrapped = function (...args) {
+        const res = orig.apply(this, args);
+        onLocationOrHistoryChange();
+        return res;
+      };
+      wrapped.__smceWrapped = true;
+      PAGE_WIN.history[method] = wrapped;
+    };
+    wrapHistory('pushState');
+    wrapHistory('replaceState');
+    PAGE_WIN.addEventListener('popstate', onLocationOrHistoryChange);
+  }
+
+  function onLocationOrHistoryChange() {
+    const route = parseRouteFromPath(PAGE_WIN.location.pathname);
+    if (!route) return;
+    const newRouteKey = `${route.appid}:${route.itemSlug}`;
+    if (newRouteKey !== state.routeKey) {
+      // SPA 跳到了另一个饰品页：重置本页状态并尝试读新 SSR 或从当前页 HTML 补拉
+      state.routeKey = newRouteKey;
+      state.appid = route.appid;
+      state.buckets = [];
+      state.activeBucketId = null;
+      state.manualBucketOverride = null;
+      state.lastSeenHistBucket = null;
+      state.lastSeenDomBucket = null;
+      state.customBuyMinor = null;
+      state.customBuySource = 'auto';
+      state.userTouchedCooldown = false;
+      state.ssrHydrated = false;
+      hydrateFromSsr();
+    } else {
+      // 同一饰品内切磨损/筛选
+      const histName = PAGE_WIN.history?.state?.marketQuery?.strItemName;
+      if (histName && state.buckets.some(b => b.bucket_id === histName)) {
+        state.lastSeenHistBucket = histName;
+        state.manualBucketOverride = null;
+        if (histName !== state.activeBucketId) switchBucket(histName, false);
+      } else if (route.bucketParam && state.buckets.some(b => b.bucket_id === route.bucketParam)) {
+        state.lastSeenHistBucket = route.bucketParam;
+        state.manualBucketOverride = null;
+        if (route.bucketParam !== state.activeBucketId) switchBucket(route.bucketParam, false);
+      }
+    }
+    scheduleRender(60);
+  }
+
+  async function fetchSteamQueryAction(path, q, qp) {
+    if (!origFetch) return null;
+    const url = new URL(path, PAGE_WIN.location.origin);
+    url.searchParams.set('q', q);
+    url.searchParams.set('qp', JSON.stringify(qp));
+    const resp = await origFetch(url.toString(), {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        [ACTION_HEADER]: 'queryAction',
+        Accept: 'application/json',
+      },
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    return json?.data ?? null;
+  }
+
+  async function ensureBucketData(appid, bucketId) {
+    if (!appid || !bucketId) return;
+    const tasks = [];
+    if (!state.priceHistories.has(bucketId)) {
+      const k = `ph:${appid}:${bucketId}`;
+      if (!state.inFlight.has(k)) {
+        state.inFlight.add(k);
+        tasks.push(
+          fetchSteamQueryAction('/market/actions', 'QueryPriceHistory', [appid, bucketId])
+            .then(data => {
+              if (data && Array.isArray(data.prices)) state.priceHistories.set(bucketId, data);
+            })
+            .catch(() => {})
+            .finally(() => state.inFlight.delete(k)),
+        );
+      }
+    }
+    if (!state.orderbooks.has(bucketId)) {
+      const k = `ob:${appid}:${bucketId}`;
+      if (!state.inFlight.has(k)) {
+        state.inFlight.add(k);
+        tasks.push(
+          fetchSteamQueryAction('/market/orderbook', 'Load', [appid, bucketId])
+            .then(data => {
+              const ob = data?.data || data;
+              if (ob && (ob.amtMinSellOrder != null || ob.amtMaxBuyOrder != null)) {
+                state.orderbooks.set(bucketId, ob);
+              }
+            })
+            .catch(() => {})
+            .finally(() => state.inFlight.delete(k)),
+        );
+      }
+    }
+    if (tasks.length > 0) {
+      state.loadingBucket = true;
+      scheduleRender(0);
+      await Promise.all(tasks);
+      state.loadingBucket = false;
+      scheduleRender(10);
+    }
+  }
+
+  function switchBucket(bucketId, isManual = false) {
+    if (!bucketId) return;
+    const changed = state.activeBucketId !== bucketId;
+    state.activeBucketId = bucketId;
+    if (isManual) state.manualBucketOverride = bucketId;
+    if (changed) {
+      // 切换磨损后自动把买入价复位为新磨损的最低在售价
+      state.customBuyMinor = null;
+      state.customBuySource = 'auto';
+      if (!state.userTouchedCooldown) {
+        const desc = state.descriptions.get(bucketId);
+        state.cooldownDays = resolveBucketCooldownDays(desc, state.appid);
+      }
+      ensureBucketData(state.appid, bucketId);
+      scheduleRender(10);
+    }
+  }
+
+  function detectSelectedBucketFromDom() {
+    if (!state.buckets || state.buckets.length <= 1) return null;
+    // 在 Steam 磨损切换卡片中，选中态带 data-selected="true" 且含磨损文字
+    const selectedTabs = document.querySelectorAll('[data-selected="true"]');
+    if (!selectedTabs.length) return null;
+    // 检查 StatTrak / 纪念品 开关状态
+    const switches = Array.from(document.querySelectorAll('[role="switch"]'));
+    let stOn = false;
+    let suvOn = false;
+    for (const sw of switches) {
+      const checked = sw.getAttribute('aria-checked') === 'true' || sw.dataset.state === 'checked';
+      if (!checked) continue;
+      const parentText = (sw.parentElement?.textContent || '').trim();
+      if (/StatTrak/i.test(parentText)) stOn = true;
+      if (/纪念品|Souvenir/i.test(parentText)) suvOn = true;
+    }
+
+    for (const el of selectedTabs) {
+      const txt = (el.textContent || '').trim();
+      if (!txt || txt.length > 80) continue;
+      // 排除价格走势图的 周/月/年/总览 切换项
+      if (/^(周|月|年|总览|Week|Month|Year|Lifetime)$/i.test(txt)) continue;
+      const candidates = state.buckets.filter(b => {
+        const inside = (b.localized_name_inside_group || '').trim();
+        return inside && txt.includes(inside.replace(/^(StatTrak™|纪念品|Souvenir)\s*/i, ''));
+      });
+      if (candidates.length === 1) return candidates[0].bucket_id;
+      if (candidates.length > 1) {
+        const exact = candidates.find(b => {
+          const isSt = /StatTrak/i.test(b.bucket_id);
+          const isSuv = /^Souvenir\b/i.test(b.bucket_id);
+          return isSt === stOn && isSuv === suvOn;
+        });
+        if (exact) return exact.bucket_id;
+      }
+    }
+    return null;
+  }
+
+  function syncActiveBucketFromContext() {
+    if (!state.buckets.length) return;
+    const histName = PAGE_WIN.history?.state?.marketQuery?.strItemName;
+    if (histName && state.buckets.some(b => b.bucket_id === histName)) {
+      if (histName !== state.lastSeenHistBucket) {
+        state.lastSeenHistBucket = histName;
+        state.manualBucketOverride = null;
+        if (histName !== state.activeBucketId) switchBucket(histName, false);
+      }
+      return;
+    }
+    const domBucket = detectSelectedBucketFromDom();
+    if (domBucket && domBucket !== state.lastSeenDomBucket) {
+      state.lastSeenDomBucket = domBucket;
+      state.manualBucketOverride = null;
+      if (domBucket !== state.activeBucketId) switchBucket(domBucket, false);
+    }
+  }
+
+  async function fetchFreshSsrFromHtml(href) {
+    if (!origFetch) return;
+    const key = `html:${href}`;
+    if (state.inFlight.has(key)) return;
+    state.inFlight.add(key);
+    state.loadingBucket = true;
+    scheduleRender(0);
+    try {
+      const resp = await origFetch(href, { credentials: 'same-origin' });
+      if (!resp.ok) return;
+      const html = await resp.text();
+      const match = /<script[^>]+id="valve-ssr-data"[^>]*>([\s\S]*?)<\/script>/.exec(html);
+      if (!match) return;
+      const freshSsr = JSON.parse(match[1]);
+      applyParsedSsr(parseSsrPayload(freshSsr), parseRouteFromPath(PAGE_WIN.location.pathname));
+    } catch {
+      /* 忽略 */
+    } finally {
+      state.inFlight.delete(key);
+      state.loadingBucket = false;
+      scheduleRender(20);
+    }
+  }
+
+  function applyParsedSsr(parsed, route) {
+    if (parsed.appid) state.appid = parsed.appid;
+    if (parsed.currencyCfg) state.currencyCfg = parsed.currencyCfg;
+    if (parsed.publisherFeePct != null) state.publisherFeePct = parsed.publisherFeePct;
+    if (parsed.buckets.length > 0) state.buckets = parsed.buckets;
+
+    parsed.priceHistories.forEach((v, k) => state.priceHistories.set(k, v));
+    parsed.orderbooks.forEach((v, k) => state.orderbooks.set(k, v));
+    parsed.descriptions.forEach((v, k) => state.descriptions.set(k, v));
+
+    const histName = PAGE_WIN.history?.state?.marketQuery?.strItemName;
+    const initialBucket =
+      (histName && state.buckets.some(b => b.bucket_id === histName) && histName) ||
+      (route?.bucketParam && state.buckets.some(b => b.bucket_id === route.bucketParam) && route.bucketParam) ||
+      parsed.initialSelectedBucketID ||
+      parsed.initialFallbackBucketID ||
+      state.buckets[0]?.bucket_id ||
+      Array.from(state.priceHistories.keys())[0] ||
+      null;
+
+    if (histName && state.buckets.some(b => b.bucket_id === histName)) {
+      state.lastSeenHistBucket = histName;
+    }
+
+    if (initialBucket) {
+      state.activeBucketId = initialBucket;
+      const desc = state.descriptions.get(initialBucket);
+      if (!state.userTouchedCooldown) {
+        state.cooldownDays = resolveBucketCooldownDays(desc, state.appid);
+      }
+      ensureBucketData(state.appid, initialBucket);
+    }
+    state.ssrHydrated = true;
+    return Boolean(initialBucket);
+  }
+
+  function hydrateFromSsr() {
+    let ssrObj = PAGE_WIN.SSR;
+    if (!ssrObj) {
+      const el = document.getElementById('valve-ssr-data');
+      if (el?.textContent) {
+        try {
+          ssrObj = JSON.parse(el.textContent);
+        } catch {
+          ssrObj = null;
+        }
+      }
+    }
+    const route = parseRouteFromPath(PAGE_WIN.location.pathname);
+    if (route) {
+      state.routeKey = `${route.appid}:${route.itemSlug}`;
+      state.appid = route.appid;
+    }
+    if (!ssrObj) return false;
+
+    const parsed = parseSsrPayload(ssrObj);
+    // 若 SPA 跳转到了新物品页但 window.SSR 仍停留在旧物品，则改走当前页 HTML 抓取最新 SSR 数据
+    if (route && parsed.itemNameSlug && parsed.itemNameSlug !== route.itemSlug) {
+      fetchFreshSsrFromHtml(PAGE_WIN.location.href);
+      return false;
+    }
+    return applyParsedSsr(parsed, route);
+  }
+
+  /* ========================= 5. Shadow DOM 紧凑面板渲染 ========================= */
+
+  const PANEL_CSS = `
+    :host {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      margin: 0 0 12px 0;
+      font-family: var(--font-family, "Motiva Sans", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif);
+      color: var(--color-text-body-body, #c5ccd4);
+      font-size: 12px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+    * { box-sizing: border-box; }
+    .card {
+      background: #141a21;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 12px;
+      background: #182029;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      flex-wrap: wrap;
+    }
+    .card.collapsed .topbar {
+      border-bottom: none;
+    }
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--color-text-body-title, #e9edf2);
+      white-space: nowrap;
+    }
+    .item-tag {
+      font-size: 11.5px;
+      color: #8b929a;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 240px;
+    }
+    .bucket-select {
+      background: #10161c;
+      color: #d7dfe8;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 3px;
+      padding: 2px 6px;
+      font-size: 11.5px;
+      max-width: 210px;
+      outline: none;
+      cursor: pointer;
+    }
+    .bucket-select:focus {
+      border-color: #66c0f4;
+    }
+    .collapsed-summary {
+      display: none;
+      font-size: 12px;
+      color: #c5ccd4;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .card.collapsed .collapsed-summary {
+      display: inline-block;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .seg {
+      display: inline-flex;
+      background: #0e141b;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 3px;
+      padding: 2px;
+      gap: 1px;
+    }
+    .seg button {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: #8b929a;
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 2px;
+      cursor: pointer;
+      font-family: inherit;
+      line-height: 1.3;
+      white-space: nowrap;
+    }
+    .seg button:hover {
+      color: #e9edf2;
+    }
+    .seg button[data-active="true"] {
+      background: #273444;
+      color: #66c0f4;
+      font-weight: 600;
+    }
+    .collapse-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      background: #0e141b;
+      color: #8b929a;
+      border-radius: 3px;
+      width: 22px;
+      height: 22px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 11px;
+      padding: 0;
+    }
+    .collapse-btn:hover {
+      color: #e9edf2;
+      border-color: rgba(255, 255, 255, 0.18);
+    }
+    .body {
+      display: block;
+    }
+    .card.collapsed .body {
+      display: none;
+    }
+    .input-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      flex-wrap: wrap;
+    }
+    .buy-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .field-label {
+      color: #8b929a;
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+    .price-input-wrap {
+      display: inline-flex;
+      align-items: center;
+      background: #0d1218;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 3px;
+      padding: 0 6px;
+      height: 24px;
+    }
+    .price-input-wrap:focus-within {
+      border-color: #66c0f4;
+    }
+    .cur-sym {
+      color: #8b929a;
+      font-size: 11.5px;
+      margin-right: 3px;
+      user-select: none;
+    }
+    .price-input {
+      width: 84px;
+      border: none;
+      background: transparent;
+      color: #e9edf2;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      font-family: inherit;
+      outline: none;
+      padding: 0;
+    }
+    .quick-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: #1b242f;
+      color: #b8c2cc;
+      border-radius: 3px;
+      padding: 2px 7px;
+      font-size: 11px;
+      cursor: pointer;
+      font-family: inherit;
+      font-variant-numeric: tabular-nums;
+      height: 24px;
+      white-space: nowrap;
+    }
+    .quick-btn:hover {
+      border-color: rgba(102, 192, 244, 0.45);
+      color: #e9edf2;
+    }
+    .quick-btn[data-active="true"] {
+      border-color: rgba(102, 192, 244, 0.65);
+      background: rgba(102, 192, 244, 0.14);
+      color: #66c0f4;
+    }
+    .quick-btn.hidden {
+      display: none;
+    }
+    .breakeven-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-inline {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .metric-inline .k {
+      color: #8b929a;
+      font-size: 11px;
+    }
+    .metric-inline .v {
+      color: #e9edf2;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .metric-inline .v.warn {
+      color: #dcb259;
+    }
+    .metric-inline .v.good {
+      color: #82b461;
+    }
+    .metric-inline .v.bad {
+      color: #d46a5a;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    @media (max-width: 640px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+      .col + .col {
+        border-left: none !important;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+      }
+    }
+    .col {
+      padding: 9px 12px;
+      min-width: 0;
+    }
+    .col + .col {
+      border-left: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .col.primary {
+      background: rgba(102, 192, 244, 0.055);
+      box-shadow: inset 0 2px 0 0 #66c0f4;
+    }
+    .col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 3px;
+    }
+    .col-label {
+      font-size: 11px;
+      color: #8b929a;
+      white-space: nowrap;
+    }
+    .col.primary .col-label {
+      color: #66c0f4;
+      font-weight: 600;
+    }
+    .col-chg {
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: #8b929a;
+    }
+    .col-price {
+      font-size: 19px;
+      font-weight: 700;
+      color: #e9edf2;
+      letter-spacing: -0.2px;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.25;
+      margin-bottom: 3px;
+    }
+    .col-net {
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      color: #9aa3ad;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .pnl-pos { color: #82b461; }
+    .pnl-neg { color: #d46a5a; }
+    .pnl-flat { color: #dcb259; }
+    .empty-state {
+      padding: 12px;
+      color: #8b929a;
+      font-size: 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .footer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 12px;
+      background: #11161d;
+      flex-wrap: wrap;
+    }
+    .range-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 1 1 260px;
+      min-width: 200px;
+      font-variant-numeric: tabular-nums;
+    }
+    .range-edge {
+      font-size: 11px;
+      color: #8b929a;
+      white-space: nowrap;
+    }
+    .range-track {
+      position: relative;
+      flex: 1 1 auto;
+      height: 14px;
+      margin: 0 4px;
+      display: flex;
+      align-items: center;
+    }
+    .range-line {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 2px;
+    }
+    .range-iqr {
+      position: absolute;
+      height: 5px;
+      background: rgba(102, 192, 244, 0.42);
+      border-radius: 2px;
+    }
+    .range-p50 {
+      position: absolute;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #66c0f4;
+      transform: translateX(-50%);
+    }
+    .range-be {
+      position: absolute;
+      width: 2px;
+      height: 12px;
+      background: #dcb259;
+      transform: translateX(-50%);
+      border-radius: 1px;
+    }
+    .range-be.clamped-right::after {
+      content: "▸";
+      position: absolute;
+      right: -7px;
+      top: -2px;
+      font-size: 10px;
+      color: #dcb259;
+    }
+    .meta-tags {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: #7c858f;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .meta-badge {
+      color: #dcb259;
+    }
+  `;
+
+  function el(tag, attrs = {}, text = null) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null) continue;
+      if (k === 'class') node.className = v;
+      else node.setAttribute(k, String(v));
+    }
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function createPanelShell() {
+    const host = el('div', { id: 'smce-root', 'data-version': VERSION });
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = el('style', {}, PANEL_CSS);
+    shadow.appendChild(style);
+
+    const card = el('div', { class: 'card' });
+
+    // Topbar
+    const topbar = el('div', { class: 'topbar' });
+    const titleGroup = el('div', { class: 'title-group' });
+    const title = el('span', { class: 'title' }, '冷却后出手价预估');
+    const itemTag = el('span', { class: 'item-tag' });
+    const bucketSelect = el('select', { class: 'bucket-select', title: '切换磨损/款式' });
+    bucketSelect.style.display = 'none';
+    const collapsedSummary = el('span', { class: 'collapsed-summary' });
+    titleGroup.append(title, itemTag, bucketSelect, collapsedSummary);
+
+    const controls = el('div', { class: 'controls' });
+    const daySeg = el('div', { class: 'seg', role: 'group', 'aria-label': '冷却天数' });
+    const dayButtons = new Map();
+    for (const d of COOLDOWN_PRESETS) {
+      const btn = el('button', { type: 'button', 'data-days': d }, `${d}天`);
+      btn.addEventListener('click', () => {
+        state.cooldownDays = d;
+        state.userTouchedCooldown = true;
+        renderPanel();
+      });
+      daySeg.appendChild(btn);
+      dayButtons.set(d, btn);
+    }
+
+    const modeSeg = el('div', { class: 'seg', role: 'group', 'aria-label': '出手方式' });
+    const sellBtn = el('button', { type: 'button', title: '按市场价挂卖单排队成交' }, '挂卖');
+    const instantBtn = el('button', { type: 'button', title: '按当前买卖价差折算，冷却后直接卖给求购单' }, '秒出');
+    sellBtn.addEventListener('click', () => {
+      state.exitMode = 'sell';
+      savePrefs({ exitMode: 'sell' });
+      renderPanel();
+    });
+    instantBtn.addEventListener('click', () => {
+      state.exitMode = 'instant';
+      savePrefs({ exitMode: 'instant' });
+      renderPanel();
+    });
+    modeSeg.append(sellBtn, instantBtn);
+
+    const collapseBtn = el('button', { type: 'button', class: 'collapse-btn', title: '收起 / 展开' }, '▾');
+    collapseBtn.addEventListener('click', () => {
+      state.collapsed = !state.collapsed;
+      savePrefs({ collapsed: state.collapsed });
+      renderPanel();
+    });
+
+    controls.append(daySeg, modeSeg, collapseBtn);
+    topbar.append(titleGroup, controls);
+
+    // Body
+    const body = el('div', { class: 'body' });
+
+    // Row 2: Buy price + Breakeven
+    const inputRow = el('div', { class: 'input-row' });
+    const buyGroup = el('div', { class: 'buy-group' });
+    const buyLabel = el('span', { class: 'field-label' }, '买入价');
+    const inputWrap = el('span', { class: 'price-input-wrap' });
+    const curSym = el('span', { class: 'cur-sym' }, '$');
+    const priceInput = el('input', {
+      type: 'text',
+      inputmode: 'decimal',
+      class: 'price-input',
+      'aria-label': '买入价',
+    });
+    inputWrap.append(curSym, priceInput);
+
+    const btnDirect = el('button', { type: 'button', class: 'quick-btn', title: '按当前最低在售价买入' });
+    const btnBuyOrder = el('button', { type: 'button', class: 'quick-btn hidden', title: '按当前最高求购价 + 1 档挂单买入' });
+
+    priceInput.addEventListener('input', () => {
+      const parsed = parseUserPriceToMinor(priceInput.value, state.currencyCfg);
+      if (parsed && parsed > 0) {
+        state.customBuyMinor = parsed;
+        state.customBuySource = 'manual';
+      } else {
+        state.customBuyMinor = null;
+        state.customBuySource = 'auto';
+      }
+      renderPanel({ skipInputSync: true });
+    });
+
+    btnDirect.addEventListener('click', () => {
+      state.customBuyMinor = null;
+      state.customBuySource = 'auto';
+      renderPanel();
+    });
+
+    btnBuyOrder.addEventListener('click', () => {
+      const ob = state.orderbooks.get(state.activeBucketId);
+      const step = getCurrencyStep(state.currencyCfg);
+      if (ob?.amtMaxBuyOrder > 0) {
+        state.customBuyMinor = Math.round(ob.amtMaxBuyOrder) + step.increment;
+        state.customBuySource = 'buyorder';
+        renderPanel();
+      }
+    });
+
+    bucketSelect.addEventListener('change', () => {
+      if (bucketSelect.value) switchBucket(bucketSelect.value, true);
+    });
+
+    buyGroup.append(buyLabel, inputWrap, btnDirect, btnBuyOrder);
+
+    const breakevenGroup = el('div', { class: 'breakeven-group' });
+    const beMetric = el('span', { class: 'metric-inline' });
+    const beKey = el('span', { class: 'k' }, '保本挂单');
+    const beVal = el('span', { class: 'v' }, '--');
+    beMetric.append(beKey, beVal);
+
+    const probMetric = el('span', { class: 'metric-inline' });
+    const probKey = el('span', { class: 'k' }, '历史回本率');
+    const probVal = el('span', { class: 'v' }, '--');
+    probMetric.append(probKey, probVal);
+
+    const volMetric = el('span', { class: 'metric-inline' });
+    const volKey = el('span', { class: 'k' }, '日均成交');
+    const volVal = el('span', { class: 'v' }, '--');
+    volMetric.append(volKey, volVal);
+
+    breakevenGroup.append(beMetric, probMetric, volMetric);
+    inputRow.append(buyGroup, breakevenGroup);
+
+    // Row 3: 3-column scenarios
+    const grid = el('div', { class: 'grid' });
+    const makeCol = (key, defaultLabel, primary) => {
+      const col = el('div', { class: primary ? 'col primary' : 'col', 'data-col': key });
+      const head = el('div', { class: 'col-head' });
+      const label = el('span', { class: 'col-label' }, defaultLabel);
+      const chg = el('span', { class: 'col-chg' }, '--');
+      head.append(label, chg);
+      const price = el('div', { class: 'col-price' }, '--');
+      const net = el('div', { class: 'col-net' }, '--');
+      col.append(head, price, net);
+      grid.appendChild(col);
+      return { col, label, chg, price, net };
+    };
+    const cols = {
+      p25: makeCol('p25', '保守 (P25)', false),
+      p50: makeCol('p50', '中性预估 (P50)', true),
+      p75: makeCol('p75', '乐观 (P75)', false),
+    };
+
+    const emptyState = el('div', { class: 'empty-state' });
+    emptyState.style.display = 'none';
+
+    // Row 4: Footer visual distribution bar + meta
+    const footerRow = el('div', { class: 'footer-row' });
+    const rangeWrap = el('div', { class: 'range-wrap' });
+    const rangeLeft = el('span', { class: 'range-edge' }, '--');
+    const rangeTrack = el('div', { class: 'range-track' });
+    const rangeLine = el('div', { class: 'range-line' });
+    const rangeIqr = el('div', { class: 'range-iqr' });
+    const rangeP50 = el('div', { class: 'range-p50' });
+    const rangeBe = el('div', { class: 'range-be' });
+    rangeTrack.append(rangeLine, rangeIqr, rangeP50, rangeBe);
+    const rangeRight = el('span', { class: 'range-edge' }, '--');
+    rangeWrap.append(rangeLeft, rangeTrack, rangeRight);
+
+    const metaTags = el('div', { class: 'meta-tags' });
+    const metaWarn = el('span', { class: 'meta-badge' });
+    const metaText = el('span');
+    metaTags.append(metaWarn, metaText);
+
+    footerRow.append(rangeWrap, metaTags);
+    body.append(inputRow, grid, emptyState, footerRow);
+    card.append(topbar, body);
+    shadow.appendChild(card);
+
+    return {
+      host,
+      card,
+      itemTag,
+      bucketSelect,
+      collapsedSummary,
+      dayButtons,
+      sellBtn,
+      instantBtn,
+      collapseBtn,
+      curSym,
+      priceInput,
+      btnDirect,
+      btnBuyOrder,
+      beMetric,
+      beVal,
+      probMetric,
+      probVal,
+      volMetric,
+      volVal,
+      grid,
+      cols,
+      emptyState,
+      footerRow,
+      rangeWrap,
+      rangeLeft,
+      rangeIqr,
+      rangeP50,
+      rangeBe,
+      rangeRight,
+      metaWarn,
+      metaText,
+    };
+  }
+
+  function findMountTarget() {
+    // 1. 新版 Steam 市场：找「售价中位数 / Median Sale Prices」图表区块（语言无关：h2 所在行旁边带 [data-selected] 的时间跨度切换）
+    const h2List = document.querySelectorAll('h2');
+    for (const h2 of h2List) {
+      const headerRow = h2.parentElement;
+      if (!headerRow) continue;
+      const tabs = headerRow.querySelectorAll('[data-selected]');
+      if (tabs.length >= 3) {
+        // 向上找到图表块容器，在其正上方插入
+        const chartBlock = headerRow.parentElement || headerRow;
+        if (chartBlock.parentElement) {
+          return { parent: chartBlock.parentElement, before: chartBlock };
+        }
+      }
+    }
+
+    // 2. 备用：经典旧版 Steam 市场页面
+    const legacyChart = document.getElementById('pricehistory') || document.getElementById('market_commodity_order_spread');
+    if (legacyChart?.parentElement) {
+      return { parent: legacyChart.parentElement, before: legacyChart };
+    }
+
+    return null;
+  }
+
+  function isReactHydrated() {
+    if (!PAGE_WIN.SSR) return true; // 旧版非 SSR 页面无需等 React 水合
+    const probe = document.querySelector('h2') || document.getElementById('CommunityTemplate');
+    if (!probe) return false;
+    return Object.keys(probe).some(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+  }
+
+  let pageLoadedAt = 0;
+
+  function markPageLoaded() {
+    if (!pageLoadedAt) pageLoadedAt = Date.now();
+  }
+
+  function canMountSafely() {
+    if (isReactHydrated()) return true;
+    // 仅在整页资源（含 async JS）加载完成 3 秒后仍未检测到 React Fiber 时兜底挂载，避免晚高峰慢网抢在水合前插 DOM 引发 React #418
+    if (document.readyState === 'complete') {
+      markPageLoaded();
+      return Date.now() - pageLoadedAt >= 3000;
+    }
+    return false;
+  }
+
+  function ensureMounted() {
+    if (!document.body) return false;
+    if (!canMountSafely()) return false;
+    if (!uiRefs) uiRefs = createPanelShell();
+    if (uiRefs.host.isConnected) return true;
+
+    const target = findMountTarget();
+    if (!target) return false;
+    target.parent.insertBefore(uiRefs.host, target.before);
+    return true;
+  }
+
+  function syncBucketSelectOptions() {
+    if (!uiRefs) return;
+    const { bucketSelect, itemTag } = uiRefs;
+    const activeBucket = state.buckets.find(b => b.bucket_id === state.activeBucketId);
+
+    if (state.buckets.length > 1) {
+      itemTag.style.display = 'none';
+      bucketSelect.style.display = '';
+      const key = state.buckets.map(b => b.bucket_id).join('|');
+      if (bucketSelect.dataset.key !== key) {
+        bucketSelect.textContent = '';
+        for (const b of state.buckets) {
+          const label = b.localized_name_inside_group || b.localized_name || b.bucket_id;
+          const opt = el('option', { value: b.bucket_id }, b.strPrice ? `${label} · ${b.strPrice}` : label);
+          bucketSelect.appendChild(opt);
+        }
+        bucketSelect.dataset.key = key;
+      }
+      if (state.activeBucketId && bucketSelect.value !== state.activeBucketId) {
+        bucketSelect.value = state.activeBucketId;
+      }
+    } else {
+      bucketSelect.style.display = 'none';
+      itemTag.style.display = '';
+      itemTag.textContent = activeBucket?.localized_name || state.activeBucketId || '';
+    }
+  }
+
+  function renderPanel(opts = {}) {
+    if (!uiRefs) return;
+    syncBucketSelectOptions();
+
+    const {
+      card,
+      collapsedSummary,
+      dayButtons,
+      sellBtn,
+      instantBtn,
+      collapseBtn,
+      curSym,
+      priceInput,
+      btnDirect,
+      btnBuyOrder,
+      beMetric,
+      beVal,
+      probMetric,
+      probVal,
+      volMetric,
+      volVal,
+      grid,
+      cols,
+      emptyState,
+      rangeWrap,
+      rangeLeft,
+      rangeIqr,
+      rangeP50,
+      rangeBe,
+      rangeRight,
+      metaWarn,
+      metaText,
+    } = uiRefs;
+
+    card.classList.toggle('collapsed', state.collapsed);
+    collapseBtn.textContent = state.collapsed ? '▸' : '▾';
+
+    for (const [d, btn] of dayButtons.entries()) {
+      btn.setAttribute('data-active', String(state.cooldownDays === d));
+    }
+    sellBtn.setAttribute('data-active', String(state.exitMode === 'sell'));
+    instantBtn.setAttribute('data-active', String(state.exitMode === 'instant'));
+
+    const activeBucket = state.buckets.find(b => b.bucket_id === state.activeBucketId) || null;
+    const ph = state.priceHistories.get(state.activeBucketId);
+    const ob = state.orderbooks.get(state.activeBucketId);
+    const cur = state.currencyCfg || {
+      strSymbol: '$',
+      bSuffixSymbol: false,
+      bSpaceForSymbol: false,
+      bWholeUnitsOnly: false,
+      strDecimalSymbol: '.',
+      strThousandsSeparator: ',',
+    };
+    curSym.textContent = cur.strSymbol || '$';
+
+    const est = estimateCooldownExit({
+      rawPrices: ph?.prices || [],
+      orderbook: ob || null,
+      bucketMinPriceMinor: activeBucket?.min_price ? Number(activeBucket.min_price) : null,
+      cooldownDays: state.cooldownDays,
+      customBuyMinor: state.customBuyMinor,
+      exitMode: state.exitMode,
+      publisherFeePct: state.publisherFeePct,
+      steamFeePct: DEFAULT_STEAM_FEE,
+      currencyCfg: cur,
+    });
+
+    // 同步买入价输入框（用户输入时不打断）
+    const isInputFocused = uiRefs.host.shadowRoot?.activeElement === priceInput;
+    if (!opts.skipInputSync && !isInputFocused) {
+      if (est.activeBuyMinor) {
+        priceInput.value = cur.bWholeUnitsOnly
+          ? String(Math.round(est.activeBuyMinor / 100))
+          : (est.activeBuyMinor / 100).toFixed(2);
+      } else {
+        priceInput.value = '';
+      }
+    }
+
+    // 快捷买入按钮
+    if (est.minSellMinor) {
+      btnDirect.classList.remove('hidden');
+      btnDirect.textContent = `直购 ${formatMoneyMinor(est.minSellMinor, cur)}`;
+      btnDirect.setAttribute('data-active', String(state.customBuySource === 'auto'));
+    } else {
+      btnDirect.classList.add('hidden');
+    }
+
+    if (est.quickBuyOrderMinor) {
+      btnBuyOrder.classList.remove('hidden');
+      btnBuyOrder.textContent = `求购 ${formatMoneyMinor(est.quickBuyOrderMinor, cur)}`;
+      btnBuyOrder.setAttribute('data-active', String(state.customBuySource === 'buyorder'));
+    } else {
+      btnBuyOrder.classList.add('hidden');
+    }
+
+    // 保本挂单价
+    if (est.breakeven && est.breakeven.buyerPays > 0) {
+      beVal.textContent = `${formatMoneyMinor(est.breakeven.buyerPays, cur)} (${formatPct(est.breakevenGainPct, true)})`;
+      beMetric.title = `按 Steam ${Math.round(est.steamFeePct * 100)}% + 游戏 ${Math.round(est.publisherFeePct * 100)}% 手续费计算：` +
+        `挂单 ${formatMoneyMinor(est.breakeven.buyerPays, cur)} → 扣税 ${formatMoneyMinor(est.breakeven.steamFee + est.breakeven.publisherFee, cur)} → 净到手 ${formatMoneyMinor(est.breakeven.sellerNet, cur)}`;
+    } else {
+      beVal.textContent = '--';
+      beMetric.title = '';
+    }
+
+    // 回本率
+    probVal.className = 'v';
+    if (est.breakevenProb != null) {
+      const pct = Math.round(est.breakevenProb * 100);
+      probVal.textContent = `${pct}%`;
+      probVal.classList.add(pct >= 50 ? 'good' : pct >= 25 ? 'warn' : 'bad');
+      probMetric.title = `统计窗口内，真实持仓 ${est.cooldownDays} 天后净到手 ≥ 当前买入价的加权占比`;
+    } else {
+      probVal.textContent = '--';
+      probMetric.title = '';
+    }
+
+    // 日均成交量
+    volVal.className = 'v';
+    if (est.avgDailyVol30d > 0) {
+      const volStr = est.avgDailyVol30d >= 10 ? Math.round(est.avgDailyVol30d).toLocaleString() : est.avgDailyVol30d.toFixed(1);
+      volVal.textContent = `${volStr} 件`;
+      if (est.avgDailyVol30d < 3) volVal.classList.add('warn');
+      volMetric.title = `近 30 天平均每日成交约 ${volStr} 件` + (est.avgDailyVol30d < 3 ? '（成交偏稀，挂卖可能需要较久）' : '');
+    } else {
+      volVal.textContent = '--';
+      volMetric.title = '';
+    }
+
+    // 折叠态单行摘要
+    if (est.scenarios) {
+      const s50 = est.scenarios.p50;
+      collapsedSummary.textContent =
+        `${est.cooldownDays}天后中性 ${formatMoneyMinor(s50.listMinor, cur)} · 到手 ${formatMoneyMinor(s50.netMinor, cur)} (${formatPct(s50.profitPct, true)}) · 保本 ${formatMoneyMinor(est.breakeven?.buyerPays, cur)}`;
+    } else if (state.loadingBucket) {
+      collapsedSummary.textContent = '正在加载行情数据…';
+    } else {
+      collapsedSummary.textContent = `样本不足 · 保本 ${formatMoneyMinor(est.breakeven?.buyerPays, cur)}`;
+    }
+
+    // 三档预估
+    if (est.insufficient) {
+      grid.style.display = 'none';
+      emptyState.style.display = '';
+      rangeWrap.style.visibility = 'hidden';
+      emptyState.textContent = state.loadingBucket
+        ? '正在拉取该款式的历史成交与盘口数据…'
+        : `历史有效成交样本不足（仅 ${est.sampleCount} 组），暂不输出统计区间，可参考上方保本挂单价。`;
+    } else {
+      grid.style.display = '';
+      emptyState.style.display = 'none';
+      rangeWrap.style.visibility = 'visible';
+
+      const renderCol = (key, sc) => {
+        const ref = cols[key];
+        ref.chg.textContent = formatPct(sc.returnPct, true);
+        ref.price.textContent = formatMoneyMinor(sc.listMinor, cur);
+        ref.net.textContent = '';
+
+        const netLabel = el('span', {}, `到手 ${formatMoneyMinor(sc.netMinor, cur)}`);
+        ref.net.appendChild(netLabel);
+
+        if (sc.profitMinor != null && sc.profitPct != null) {
+          const cls = sc.profitMinor > 0 ? 'pnl-pos' : sc.profitMinor < 0 ? 'pnl-neg' : 'pnl-flat';
+          const pnlSpan = el(
+            'span',
+            { class: cls },
+            ` (${formatSignedMoneyMinor(sc.profitMinor, cur)} / ${formatPct(sc.profitPct, true)})`,
+          );
+          ref.net.appendChild(pnlSpan);
+        }
+
+        ref.col.title =
+          `${sc.label}：预估挂单 ${formatMoneyMinor(sc.listMinor, cur)}，扣税 ${formatMoneyMinor(sc.steamFee + sc.publisherFee, cur)} 后净到手 ${formatMoneyMinor(sc.netMinor, cur)}`;
+      };
+
+      renderCol('p25', est.scenarios.p25);
+      renderCol('p50', est.scenarios.p50);
+      renderCol('p75', est.scenarios.p75);
+
+      // 底部迷你分布尺（P10 ~ P90，高亮 P25~P75，标出 P50 与保本线）
+      const p10 = est.scenarios.p10.listMinor;
+      const p25 = est.scenarios.p25.listMinor;
+      const p50 = est.scenarios.p50.listMinor;
+      const p75 = est.scenarios.p75.listMinor;
+      const p90 = est.scenarios.p90.listMinor;
+      const span = Math.max(1, p90 - p10);
+      const pctPos = v => Math.max(0, Math.min(100, ((v - p10) / span) * 100));
+
+      rangeLeft.textContent = `P10 ${formatMoneyMinor(p10, cur)}`;
+      rangeRight.textContent = `P90 ${formatMoneyMinor(p90, cur)}`;
+      rangeIqr.style.left = `${pctPos(p25)}%`;
+      rangeIqr.style.width = `${Math.max(2, pctPos(p75) - pctPos(p25))}%`;
+      rangeP50.style.left = `${pctPos(p50)}%`;
+
+      if (est.breakeven && est.breakeven.buyerPays > 0) {
+        rangeBe.style.display = '';
+        const rawBe = ((est.breakeven.buyerPays - p10) / span) * 100;
+        rangeBe.style.left = `${Math.max(0, Math.min(100, rawBe))}%`;
+        rangeBe.classList.toggle('clamped-right', rawBe > 100);
+        rangeBe.title = `保本挂单线：${formatMoneyMinor(est.breakeven.buyerPays, cur)}`;
+      } else {
+        rangeBe.style.display = 'none';
+      }
+    }
+
+    // 底部元数据与悬停说明
+    const warnings = [];
+    if (est.askDiverged) warnings.push('卖一偏离近期成交');
+    if (est.spreadRatio != null && est.spreadRatio >= 0.15) warnings.push(`价差 ${(est.spreadRatio * 100).toFixed(0)}%`);
+    if (est.exitMode === 'instant' && est.maxBuyMinor) warnings.push('按求购折算');
+    metaWarn.textContent = warnings.join(' · ');
+    metaWarn.style.display = warnings.length ? '' : 'none';
+
+    const winLabel = est.usedWindowDays > 0 ? `近${est.usedWindowDays}天` : '全历史';
+    const unlockStr = `${est.unlockDate.getMonth() + 1}/${est.unlockDate.getDate()}`;
+    metaText.textContent = `${winLabel} ${est.sampleCount}组 · 约 ${unlockStr} 解封`;
+
+    const tipLines = [
+      `估算口径：基于该物品 ${winLabel} 指数加权真实持仓 ${est.cooldownDays} 天涨跌幅分位数`,
+      `手续费：Steam ${Math.round(est.steamFeePct * 100)}% + 游戏 ${Math.round(est.publisherFeePct * 100)}%`,
+    ];
+    if (est.vwap7dMinor) tipLines.push(`近 7 天成交均价：${formatMoneyMinor(est.vwap7dMinor, cur)}`);
+    if (est.vwap30dMinor) tipLines.push(`近 30 天成交均价：${formatMoneyMinor(est.vwap30dMinor, cur)}`);
+    if (est.spreadRatio != null) {
+      tipLines.push(
+        `当前盘口：卖一 ${formatMoneyMinor(est.minSellMinor, cur)} / 买一 ${formatMoneyMinor(est.maxBuyMinor, cur)}（价差 ${(est.spreadRatio * 100).toFixed(1)}%）`,
+      );
+    }
+    metaText.title = tipLines.join('\n');
+  }
+
+  /* ========================= 6. 启动、监听与清理 ========================= */
+
+  function boot() {
+    if (document.readyState === 'complete') {
+      markPageLoaded();
+    } else {
+      PAGE_WIN.addEventListener('load', markPageLoaded, { once: true });
+    }
+    hydrateFromSsr();
+    if (ensureMounted()) renderPanel();
+
+    if (!mountObserver && document.body) {
+      mountObserver = new MutationObserver(() => {
+        if (!canMountSafely()) return;
+        // React 水合或切磨损可能重绘 DOM：若面板被移出或选中磨损变了，轻量同步
+        if (!uiRefs?.host?.isConnected) {
+          scheduleRender(50);
+          return;
+        }
+        if (state.buckets.length > 1) {
+          const domBucket = detectSelectedBucketFromDom();
+          if (domBucket && domBucket !== state.lastSeenDomBucket) {
+            scheduleRender(40);
+          }
+        }
+      });
+      mountObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-selected', 'aria-checked'],
+      });
+    }
+
+    // 等待 React 水合完成后立即挂载，慢网场景下最长轮询 30 秒
+    let attempts = 0;
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      attempts += 1;
+      if (!state.ssrHydrated) hydrateFromSsr();
+      if (canMountSafely() && ensureMounted() && state.ssrHydrated) {
+        renderPanel();
+        clearInterval(pollTimer);
+        pollTimer = null;
+      } else if (attempts >= 150) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }, 200);
+  }
+
+  function teardown() {
+    if (renderTimer) clearTimeout(renderTimer);
+    if (pollTimer) clearInterval(pollTimer);
+    if (mountObserver) mountObserver.disconnect();
+    PAGE_WIN.removeEventListener('popstate', onLocationOrHistoryChange);
+    if (uiRefs?.host?.parentElement) uiRefs.host.remove();
+    uiRefs = null;
+  }
+
+  PAGE_WIN.__smceTeardown = teardown;
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    try {
+      GM_registerMenuCommand('展开 / 收起预估面板', () => {
+        state.collapsed = !state.collapsed;
+        savePrefs({ collapsed: state.collapsed });
+        renderPanel();
+      });
+      GM_registerMenuCommand('重置买入价为当前最低卖价', () => {
+        state.customBuyMinor = null;
+        state.customBuySource = 'auto';
+        renderPanel();
+      });
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  installNetworkAndHistoryHooks();
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
+})();
