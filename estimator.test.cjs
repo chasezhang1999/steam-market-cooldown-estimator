@@ -13,9 +13,11 @@ test('油猴头部元信息完整且包含跨机自动更新地址', () => {
   const src = fs.readFileSync(SCRIPT_PATH, 'utf8');
   assert.match(src, /@name\s+Steam 市场冷却后出手价预估/);
   assert.match(src, /@namespace\s+chase\.steam-market-cooldown-estimator/);
-  assert.match(src, /@version\s+0\.3\.0/);
+  assert.match(src, /@version\s+0\.4\.0/);
   assert.match(src, /@match\s+https:\/\/steamcommunity\.com\/market\/listings\/\*\/\*/);
   assert.match(src, /@match\s+https:\/\/smis\.club\/\*/);
+  assert.match(src, /@match\s+https:\/\/csqaq\.com\/\*/);
+  assert.match(src, /@match\s+https:\/\/www\.csqaq\.com\/\*/);
   assert.match(src, /@grant\s+GM_addValueChangeListener/);
   assert.match(src, /@grant\s+GM_xmlhttpRequest/);
   assert.match(src, /@connect\s+open\.er-api\.com/);
@@ -391,4 +393,80 @@ test('挂刀折率计算与跨币种汇率换算（CNY 直算 + USD 隐含汇率
   const stale = api.formatRelativeAge('2026-12-04 22:08:24', 0, nowMs);
   assert.equal(stale.text, '2小时前');
   assert.equal(stale.stale, true);
+});
+
+test('csqaq.com 挂刀列表与单品详情解析，以及与 smis.club 的多源合并/过期淘汰', () => {
+  const csqaqRow = {
+    id: 17041,
+    buff_id: 928561,
+    buff_sell_price: 1.35,
+    buff_sell_num: 160,
+    buff_buy_price: 1.2,
+    steam_sell_price: 2.38,
+    steam_buy_price: 2.22,
+    market_hash_name: 'Sticker | Grim (Holo) | Paris 2023',
+    name: '印花 | Grim（全息）| 2023年巴黎锦标赛',
+    yyyp_id: 104088,
+    yyyp_sell_price: 1.3,
+    yyyp_sell_num: 145,
+    yyyp_buy_price: 1,
+  };
+
+  // 1) /proxies/api/v1/info/exchange_detail
+  const ex = api.extractCsqaqItemsFromPayload('/proxies/api/v1/info/exchange_detail', { code: 200, data: [csqaqRow] });
+  assert.equal(ex.length, 1);
+  assert.equal(ex[0].source, 'csqaq');
+  assert.equal(ex[0].csqaqId, '17041');
+  assert.equal(ex[0].hashName, 'Sticker | Grim (Holo) | Paris 2023');
+  assert.equal(ex[0].steamSellCny, 2.38);
+
+  const sorted = api.getSortedSmisPlatforms(ex[0]);
+  assert.deepEqual(sorted.map(p => p.key), ['uuyp', 'buff']);
+  assert.match(sorted[0].url, /youpin898\.com.*templateId=104088/);
+  assert.match(sorted[1].url, /buff\.163\.com\/goods\/928561/);
+
+  // 2) /proxies/api/v1/info/good（使用 yyyp_steam_price 兜底）
+  const detail = api.extractCsqaqItemsFromPayload('/proxies/api/v1/info/good', {
+    code: 200,
+    data: {
+      goods_info: {
+        id: 17041,
+        market_hash_name: 'Sticker | Grim (Holo) | Paris 2023',
+        name: '印花 | Grim（全息）| 2023年巴黎锦标赛',
+        buff_id: 928561,
+        buff_sell_price: 1.32,
+        yyyp_id: 104088,
+        yyyp_sell_price: 1.28,
+        yyyp_steam_price: 2.21,
+      },
+    },
+  });
+  assert.equal(detail.length, 1);
+  assert.equal(detail[0].steamSellCny, 2.21);
+
+  // 3) 多源合并：smis 先同步（含 C5/BUFF），1 小时后 csqaq 更新 BUFF/悠悠 -> 保留两站 ID 并合并 C5
+  const t0 = 1_700_000_000_000;
+  const smisItem = api.normalizeSmisItem({
+    id: 99,
+    hashName: 'Sticker | Grim (Holo) | Paris 2023',
+    cnName: '印花 | Grim（全息）| 2023年巴黎锦标赛',
+    buffSellPrice: 1.40,
+    c5SellPrice: 1.38,
+    steamSellPrice: 2.35,
+  }, t0);
+  const { cache: c1 } = api.mergeSmisCache(null, [smisItem], 800, t0);
+  const { cache: c2 } = api.mergeSmisCache(c1, ex, 800, t0 + 3600 * 1000);
+  const merged = api.findSmisRecord(c2, 'Sticker | Grim (Holo) | Paris 2023', null);
+  assert.equal(merged.smisId, '99');
+  assert.equal(merged.csqaqId, '17041');
+  assert.equal(merged.source, 'csqaq');
+  assert.equal(merged.platforms.buff.sell, 1.35);
+  assert.equal(merged.platforms.uuyp.sell, 1.3);
+  assert.equal(merged.platforms.c5.sell, 1.38, '6 小时内应保留另一站补充的 C5 价');
+
+  // 4) 超过 6 小时后再由 csqaq 刷新 -> 旧站过期的 C5 价不再保留，防止混入过期旧价
+  const { cache: c3 } = api.mergeSmisCache(c1, ex, 800, t0 + 8 * 3600 * 1000);
+  const refreshed = api.findSmisRecord(c3, 'Sticker | Grim (Holo) | Paris 2023', null);
+  assert.equal(refreshed.platforms.c5, undefined, '超过 6 小时旧站平台价应淘汰');
+  assert.equal(refreshed.platforms.uuyp.sell, 1.3);
 });

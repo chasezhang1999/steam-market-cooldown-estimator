@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         Steam 市场冷却后出手价预估
 // @namespace    chase.steam-market-cooldown-estimator
-// @version      0.3.0
-// @description  在 Steam 社区市场物品页嵌入紧凑估算面板：结合挂刀行情站（smis.club）外网平台买入价、实时人民币汇率换算与 Steam 历史 N 天滚动收益分位数，估算冷却后保守/中性/乐观出手价、扣税净到手、实际挂刀折率与保本挂单价。
+// @version      0.4.0
+// @description  在 Steam 社区市场物品页嵌入紧凑估算面板：结合挂刀行情站（smis.club / csqaq.com）外网平台买入价、实时人民币汇率换算与 Steam 历史 N 天滚动收益分位数，估算冷却后保守/中性/乐观出手价、扣税净到手、实际挂刀折率与保本挂单价。
 // @author       Chase
 // @license      MIT
 // @match        https://steamcommunity.com/market/listings/*/*
 // @match        https://smis.club/*
+// @match        https://csqaq.com/*
+// @match        https://www.csqaq.com/*
 // @icon         https://steamcommunity.com/favicon.ico
 // @updateURL    https://raw.githubusercontent.com/chasezhang1999/steam-market-cooldown-estimator/main/steam-market-cooldown-estimator.user.js
 // @downloadURL  https://raw.githubusercontent.com/chasezhang1999/steam-market-cooldown-estimator/main/steam-market-cooldown-estimator.user.js
@@ -38,7 +40,7 @@
 
   if (!IS_NODE_TEST && PAGE_WIN.top !== PAGE_WIN.self) return;
 
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '0.3.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '0.4.0';
   const STORAGE_KEY = 'smce_prefs_v1';
   const SMIS_CACHE_KEY = 'smce_smis_cache_v1';
   const FX_CACHE_KEY = 'smce_fx_cache_v1';
@@ -72,6 +74,16 @@
     { key: 'igxe', label: 'IGXE', sellField: 'igxeSellPrice', buyField: 'igxeBuyPrice', numField: 'igxeSellNum', idField: 'igxeId' },
     { key: 'eco', label: 'ECO', sellField: 'ecoSellPrice', buyField: 'ecoBuyPrice', numField: 'ecoSellNum', idField: 'ecoId' },
   ];
+
+  const CSQAQ_PLATFORMS = [
+    { key: 'buff', label: 'BUFF', sellField: 'buff_sell_price', buyField: 'buff_buy_price', numField: 'buff_sell_num', idField: 'buff_id' },
+    { key: 'uuyp', label: '悠悠', sellField: 'yyyp_sell_price', buyField: 'yyyp_buy_price', numField: 'yyyp_sell_num', idField: 'yyyp_id' },
+    { key: 'c5', label: 'C5', sellField: 'c5_sell_price', buyField: 'c5_buy_price', numField: 'c5_sell_num', idField: 'c5_id' },
+    { key: 'igxe', label: 'IGXE', sellField: 'igxe_sell_price', buyField: 'igxe_buy_price', numField: 'igxe_sell_num', idField: 'igxe_id' },
+    { key: 'eco', label: 'ECO', sellField: 'eco_sell_price', buyField: 'eco_buy_price', numField: 'eco_sell_num', idField: 'eco_id' },
+  ];
+
+  const STALE_MERGE_MS = 6 * 3600 * 1000;
 
   /* ========================= 1. Steam 精确手续费与格式化 ========================= */
 
@@ -280,6 +292,9 @@
 
     return {
       id: raw.id != null ? String(raw.id) : null,
+      smisId: raw.id != null ? String(raw.id) : null,
+      csqaqId: null,
+      source: 'smis',
       appid: Number(raw.appid) || 730,
       game: typeof raw.game === 'string' ? raw.game : 'csgo',
       hashName,
@@ -290,6 +305,68 @@
       syncedAt,
       platforms,
     };
+  }
+
+  function normalizeCsqaqItem(raw, syncedAt = Date.now()) {
+    if (!raw || typeof raw !== 'object') return null;
+    const hashName = typeof raw.market_hash_name === 'string' ? raw.market_hash_name.trim() : '';
+    const cnName = typeof raw.name === 'string' ? raw.name.trim() : '';
+    if (!hashName) return null;
+
+    const platforms = {};
+    let platCount = 0;
+    for (const p of CSQAQ_PLATFORMS) {
+      const sell = posNum(raw[p.sellField]);
+      if (sell != null) {
+        const buy = posNum(raw[p.buyField]);
+        const numRaw = Number(raw[p.numField]);
+        platforms[p.key] = {
+          sell,
+          buy,
+          num: Number.isFinite(numRaw) && numRaw >= 0 ? Math.round(numRaw) : null,
+          id: raw[p.idField] != null ? String(raw[p.idField]) : null,
+        };
+        platCount += 1;
+      }
+    }
+    if (platCount === 0) return null;
+
+    return {
+      id: null,
+      smisId: null,
+      csqaqId: raw.id != null ? String(raw.id) : null,
+      source: 'csqaq',
+      appid: Number(raw.appid) || 730,
+      game: 'csgo',
+      hashName,
+      cnName,
+      steamSellCny: posNum(raw.steam_sell_price) ?? posNum(raw.yyyp_steam_price),
+      steamBuyCny: posNum(raw.steam_buy_price),
+      updateTime: typeof raw.updated_at === 'string' ? raw.updated_at : null,
+      syncedAt,
+      platforms,
+    };
+  }
+
+  function extractCsqaqItemsFromPayload(urlPath, payload) {
+    if (!payload || typeof payload !== 'object') return [];
+    const data = payload.data;
+    if (!data) return [];
+    if (!/\/proxies\/api\/v1\/info\//.test(urlPath)) return [];
+
+    // 单品详情：/proxies/api/v1/info/good?id=...
+    if (data.goods_info && typeof data.goods_info === 'object') {
+      const one = normalizeCsqaqItem(data.goods_info);
+      return one ? [one] : [];
+    }
+    // 挂刀列表、榜单、饰品分页
+    let arr = null;
+    if (Array.isArray(data)) arr = data;
+    else if (Array.isArray(data.data)) arr = data.data;
+    else if (Array.isArray(data.list)) arr = data.list;
+    else if (Array.isArray(data.items)) arr = data.items;
+    if (!arr) return [];
+    return arr.map(x => normalizeCsqaqItem(x)).filter(Boolean);
   }
 
   function extractSmisItemsFromPayload(urlPath, payload) {
@@ -318,17 +395,26 @@
     for (const rec of normalizedItems) {
       if (!rec?.hashName) continue;
       const prev = items[rec.hashName];
-      // 若详情页字段更全，与旧记录合并保留 ID
+      // 若旧缓存距今不超过 6 小时，合并保留多源平台（如 smis 的 C5/IGXE + csqaq 的最新 BUFF/悠悠）；超时则以新同步为准防止混入过期旧价
       if (prev && prev.platforms) {
-        const mergedPlats = { ...prev.platforms };
+        const keepOldPlats = prev.syncedAt && nowMs - prev.syncedAt <= STALE_MERGE_MS;
+        const mergedPlats = keepOldPlats ? { ...prev.platforms } : {};
         for (const [k, v] of Object.entries(rec.platforms)) {
           mergedPlats[k] = { ...(prev.platforms[k] || {}), ...v, id: v.id || prev.platforms[k]?.id || null };
         }
+        const smisId = rec.smisId || prev.smisId || (prev.source !== 'csqaq' ? prev.id : null) || null;
+        const csqaqId = rec.csqaqId || prev.csqaqId || null;
         items[rec.hashName] = {
           ...prev,
           ...rec,
-          id: rec.id || prev.id || null,
+          id: smisId,
+          smisId,
+          csqaqId,
+          source: rec.source || prev.source || 'smis',
           cnName: rec.cnName || prev.cnName || '',
+          steamSellCny: rec.steamSellCny ?? (keepOldPlats ? prev.steamSellCny : null),
+          steamBuyCny: rec.steamBuyCny ?? (keepOldPlats ? prev.steamBuyCny : null),
+          updateTime: rec.updateTime || (rec.source === prev.source ? prev.updateTime : null),
           platforms: mergedPlats,
           syncedAt: nowMs,
         };
@@ -878,6 +964,8 @@
       parseUserPriceToMinor,
       normalizeSmisItem,
       extractSmisItemsFromPayload,
+      normalizeCsqaqItem,
+      extractCsqaqItemsFromPayload,
       mergeSmisCache,
       findSmisRecord,
       getSortedSmisPlatforms,
@@ -939,7 +1027,21 @@
 
   const HOST = PAGE_WIN.location.hostname;
   if (HOST === 'smis.club' || HOST.endsWith('.smis.club')) {
-    runSmisSide();
+    runExternalSiteSide({
+      siteName: 'smis.club',
+      urlMarker: '/api/commodity/',
+      extractor: extractSmisItemsFromPayload,
+      searchSelectors: ['input[placeholder="请输入饰品名称搜索"]', '#layout-input'],
+    });
+    return;
+  }
+  if (HOST === 'csqaq.com' || HOST.endsWith('.csqaq.com')) {
+    runExternalSiteSide({
+      siteName: 'csqaq.com',
+      urlMarker: '/proxies/api/v1/info/',
+      extractor: extractCsqaqItemsFromPayload,
+      searchSelectors: ['.ant-select-selection-search-input', 'input[placeholder*="搜索"]'],
+    });
     return;
   }
   if (HOST === 'steamcommunity.com') {
@@ -948,9 +1050,9 @@
   }
   return;
 
-  /* ========================= 6. smis.club 侧：无感同步挂刀价 ========================= */
+  /* ========================= 6. 挂刀行情站侧（smis.club / csqaq.com）：无感同步挂刀价 ========================= */
 
-  function runSmisSide() {
+  function runExternalSiteSide({ siteName, urlMarker, extractor, searchSelectors }) {
     let pendingItems = [];
     let flushTimer = null;
     let badgeEl = null;
@@ -979,7 +1081,7 @@
           userSelect: 'none',
           boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
         });
-        badgeEl.title = '已同步至 Steam 市场冷却预估插件（点击隐藏）';
+        badgeEl.title = `已从 ${siteName} 同步至 Steam 市场冷却预估插件（点击隐藏）`;
         badgeEl.addEventListener('click', () => {
           badgeDismissed = true;
           badgeEl?.remove();
@@ -1005,7 +1107,7 @@
       }
     }
 
-    function handleSmisResponse(urlStr, json) {
+    function handleSiteResponse(urlStr, json) {
       if (!urlStr || !json) return;
       let path = '';
       try {
@@ -1013,17 +1115,17 @@
       } catch {
         return;
       }
-      const items = extractSmisItemsFromPayload(path, json);
+      const items = extractor(path, json);
       if (!items.length) return;
       pendingItems.push(...items);
       if (flushTimer) clearTimeout(flushTimer);
       flushTimer = setTimeout(flushPending, 200);
     }
 
-    // axios 在浏览器端默认走 XMLHttpRequest，同时兼容 fetch，纯只读旁路读取站点自己已拿到的响应
+    // 兼容 XHR（axios）与 fetch，纯只读旁路读取站点自己已拿到的响应
     const XHR = PAGE_WIN.XMLHttpRequest;
-    if (XHR && XHR.prototype && !XHR.prototype.__smceSmisHooked) {
-      XHR.prototype.__smceSmisHooked = true;
+    if (XHR && XHR.prototype && !XHR.prototype.__smceSiteHooked) {
+      XHR.prototype.__smceSiteHooked = true;
       const origOpen = XHR.prototype.open;
       const origSend = XHR.prototype.send;
       XHR.prototype.open = function (method, url, ...rest) {
@@ -1031,11 +1133,11 @@
         return origOpen.call(this, method, url, ...rest);
       };
       XHR.prototype.send = function (...args) {
-        if (this.__smceUrl && this.__smceUrl.includes('/api/commodity/')) {
+        if (this.__smceUrl && this.__smceUrl.includes(urlMarker)) {
           this.addEventListener('load', () => {
             try {
               if (this.status === 200 && this.responseText) {
-                handleSmisResponse(this.__smceUrl, JSON.parse(this.responseText));
+                handleSiteResponse(this.__smceUrl, JSON.parse(this.responseText));
               }
             } catch {
               /* 忽略 */
@@ -1046,19 +1148,19 @@
       };
     }
 
-    if (PAGE_WIN.fetch && !PAGE_WIN.__smceSmisFetchHooked) {
-      PAGE_WIN.__smceSmisFetchHooked = true;
+    if (PAGE_WIN.fetch && !PAGE_WIN.__smceSiteFetchHooked) {
+      PAGE_WIN.__smceSiteFetchHooked = true;
       const origFetch = PAGE_WIN.fetch.bind(PAGE_WIN);
       PAGE_WIN.fetch = function (input, init) {
         const urlStr = typeof input === 'string' ? input : input?.url || '';
         const p = origFetch(input, init);
-        if (urlStr && urlStr.includes('/api/commodity/')) {
+        if (urlStr && urlStr.includes(urlMarker)) {
           p.then(resp => {
             if (!resp || !resp.ok) return;
             resp
               .clone()
               .json()
-              .then(json => handleSmisResponse(urlStr, json))
+              .then(json => handleSiteResponse(urlStr, json))
               .catch(() => {});
           }).catch(() => {});
         }
@@ -1066,7 +1168,7 @@
       };
     }
 
-    // 支持从 Steam 面板点「挂刀站查价 ↗」跳过来时自动填词搜索（#smce_q=...）
+    // 支持从 Steam 面板点查价跳过来时自动填词搜索（#smce_q=...）
     function tryAutoSearchFromHash() {
       const hash = PAGE_WIN.location.hash || '';
       const m = /^#smce_q=(.+)$/.exec(hash);
@@ -1082,19 +1184,22 @@
       let tries = 0;
       const timer = setInterval(() => {
         tries += 1;
-        const input =
-          document.querySelector('input[placeholder="请输入饰品名称搜索"]') ||
-          document.getElementById('layout-input');
+        let input = null;
+        for (const sel of searchSelectors) {
+          input = document.querySelector(sel);
+          if (input) break;
+        }
         if (input) {
           clearInterval(timer);
           try {
+            input.focus();
             const setter = Object.getOwnPropertyDescriptor(PAGE_WIN.HTMLInputElement.prototype, 'value')?.set;
             if (setter) setter.call(input, keyword);
             else input.value = keyword;
             input.dispatchEvent(new Event('input', { bubbles: true }));
             setTimeout(() => {
               input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-            }, 180);
+            }, 200);
             PAGE_WIN.history.replaceState(null, '', PAGE_WIN.location.pathname + PAGE_WIN.location.search);
           } catch {
             /* 忽略 */
@@ -2162,7 +2267,7 @@
 
       const body = el('div', { class: 'body' });
 
-      // Row 1.5: 挂刀站外网买入价条（仅命中 smis.club 缓存时展示）
+      // Row 1.5: 挂刀站外网买入价条（命中 smis.club / csqaq.com 缓存时展示）
       const smisRow = el('div', { class: 'smis-row hidden' });
       const smisLeft = el('div', { class: 'smis-left' });
       const smisLabel = el('span', { class: 'field-label' }, '挂刀买价');
@@ -2172,8 +2277,11 @@
       const smisAge = el('span', { class: 'smis-age' });
       const smisPlatLink = el('a', { class: 'ext-link', target: '_blank', rel: 'noopener noreferrer' });
       smisPlatLink.style.display = 'none';
+      const csqaqSiteLink = el('a', { class: 'ext-link', target: '_blank', rel: 'noopener noreferrer' }, 'csqaq ↗');
+      csqaqSiteLink.style.display = 'none';
       const smisSiteLink = el('a', { class: 'ext-link', target: '_blank', rel: 'noopener noreferrer' }, 'smis ↗');
-      smisRight.append(smisAge, smisPlatLink, smisSiteLink);
+      smisSiteLink.style.display = 'none';
+      smisRight.append(smisAge, smisPlatLink, csqaqSiteLink, smisSiteLink);
       smisRow.append(smisLeft, smisRight);
 
       // Row 2: Buy price + Breakeven / Ratio metrics
@@ -2194,8 +2302,13 @@
       const btnBuyOrder = el('button', { type: 'button', class: 'quick-btn hidden', title: '按当前 Steam 最高求购价 + 1 档挂单买入' });
       const btnSmisLookup = el(
         'a',
-        { class: 'quick-btn smis-lookup hidden', target: '_blank', rel: 'noopener noreferrer', title: '打开挂刀行情站查询 BUFF/悠悠有品买入价，加载后自动回传到本页' },
-        '挂刀站查价 ↗',
+        { class: 'quick-btn smis-lookup hidden', target: '_blank', rel: 'noopener noreferrer', title: '打开 smis.club 查询外网买入价，加载后自动回传到本页' },
+        'smis查价 ↗',
+      );
+      const btnCsqaqLookup = el(
+        'a',
+        { class: 'quick-btn smis-lookup hidden', target: '_blank', rel: 'noopener noreferrer', title: '打开 csqaq.com 查询外网买入价，加载后自动回传到本页' },
+        'csqaq查价 ↗',
       );
 
       priceInput.addEventListener('input', () => {
@@ -2240,7 +2353,7 @@
         if (bucketSelect.value) switchBucket(bucketSelect.value, true);
       });
 
-      buyGroup.append(buyLabel, inputWrap, btnDirect, btnBuyOrder, btnSmisLookup);
+      buyGroup.append(buyLabel, inputWrap, btnDirect, btnBuyOrder, btnCsqaqLookup, btnSmisLookup);
 
       const breakevenGroup = el('div', { class: 'breakeven-group' });
       const m1Wrap = el('span', { class: 'metric-inline' });
@@ -2327,11 +2440,13 @@
         smisPlatsWrap,
         smisAge,
         smisPlatLink,
+        csqaqSiteLink,
         smisSiteLink,
         curSym,
         priceInput,
         btnDirect,
         btnBuyOrder,
+        btnCsqaqLookup,
         btnSmisLookup,
         m1Wrap,
         m1Key,
@@ -2463,11 +2578,13 @@
         smisPlatsWrap,
         smisAge,
         smisPlatLink,
+        csqaqSiteLink,
         smisSiteLink,
         curSym,
         priceInput,
         btnDirect,
         btnBuyOrder,
+        btnCsqaqLookup,
         btnSmisLookup,
         m1Wrap,
         m1Key,
@@ -2567,6 +2684,7 @@
       if (smisRec && smisPlats.length > 0) {
         smisRow.classList.remove('hidden');
         btnSmisLookup.classList.add('hidden');
+        btnCsqaqLookup.classList.add('hidden');
 
         smisPlatsWrap.textContent = '';
         for (const plat of smisPlats.slice(0, 4)) {
@@ -2599,9 +2717,12 @@
         }
 
         const ageInfo = formatRelativeAge(smisRec.updateTime, smisRec.syncedAt);
-        smisAge.textContent = ageInfo.text;
+        const srcTag = smisRec.source === 'csqaq' ? 'CSQAQ' : 'SMIS';
+        smisAge.textContent = ageInfo.text ? `${srcTag} · ${ageInfo.text}` : srcTag;
         smisAge.className = ageInfo.stale ? 'smis-age stale' : 'smis-age';
-        smisAge.title = smisRec.updateTime ? `挂刀站数据更新时间：${smisRec.updateTime}` : '';
+        smisAge.title = smisRec.updateTime
+          ? `来源：${srcTag}（更新时间：${smisRec.updateTime}）`
+          : `来源：${srcTag}`;
 
         if (activeSmisPlat?.url) {
           smisPlatLink.style.display = '';
@@ -2610,14 +2731,29 @@
         } else {
           smisPlatLink.style.display = 'none';
         }
-        smisSiteLink.href = smisRec.id ? `https://smis.club/commodity/${smisRec.id}` : 'https://smis.club/exchange';
+        const smisId = smisRec.smisId || (smisRec.source !== 'csqaq' ? smisRec.id : null);
+        if (smisRec.csqaqId) {
+          csqaqSiteLink.style.display = '';
+          csqaqSiteLink.href = `https://csqaq.com/goods/${smisRec.csqaqId}`;
+        } else {
+          csqaqSiteLink.style.display = 'none';
+        }
+        if (smisId || !smisRec.csqaqId) {
+          smisSiteLink.style.display = '';
+          smisSiteLink.href = smisId ? `https://smis.club/commodity/${smisId}` : 'https://smis.club/exchange';
+        } else {
+          smisSiteLink.style.display = 'none';
+        }
       } else {
         smisRow.classList.add('hidden');
         const lookupName = activeBucket?.localized_name || state.activeBucketId || '';
         if (lookupName) {
+          btnCsqaqLookup.classList.remove('hidden');
+          btnCsqaqLookup.href = `https://csqaq.com/exchange#smce_q=${encodeURIComponent(lookupName)}`;
           btnSmisLookup.classList.remove('hidden');
           btnSmisLookup.href = `https://smis.club/search#smce_q=${encodeURIComponent(lookupName)}`;
         } else {
+          btnCsqaqLookup.classList.add('hidden');
           btnSmisLookup.classList.add('hidden');
         }
       }
@@ -2971,6 +3107,9 @@
         });
         GM_registerMenuCommand('打开挂刀行情站（smis.club/exchange）', () => {
           PAGE_WIN.open('https://smis.club/exchange', '_blank', 'noopener,noreferrer');
+        });
+        GM_registerMenuCommand('打开 CSQAQ 挂刀行情（csqaq.com/exchange）', () => {
+          PAGE_WIN.open('https://csqaq.com/exchange', '_blank', 'noopener,noreferrer');
         });
         GM_registerMenuCommand('重置买入价为默认', () => {
           state.customBuyMinor = null;
