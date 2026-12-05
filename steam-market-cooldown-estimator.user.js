@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Steam 市场冷却后出手价预估
 // @namespace    chase.steam-market-cooldown-estimator
-// @version      0.2.0
-// @description  在 Steam 社区市场物品页嵌入紧凑估算面板：结合挂刀行情站（smis.club）外网平台买入价与 Steam 历史 N 天滚动收益分位数，估算冷却后保守/中性/乐观出手价、扣税净到手、实际挂刀折率与保本挂单价。
+// @version      0.3.0
+// @description  在 Steam 社区市场物品页嵌入紧凑估算面板：结合挂刀行情站（smis.club）外网平台买入价、实时人民币汇率换算与 Steam 历史 N 天滚动收益分位数，估算冷却后保守/中性/乐观出手价、扣税净到手、实际挂刀折率与保本挂单价。
 // @author       Chase
 // @license      MIT
 // @match        https://steamcommunity.com/market/listings/*/*
@@ -14,8 +14,10 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
+// @connect      open.er-api.com
 // @noframes
 // ==/UserScript==
 
@@ -36,15 +38,32 @@
 
   if (!IS_NODE_TEST && PAGE_WIN.top !== PAGE_WIN.self) return;
 
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '0.2.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '0.3.0';
   const STORAGE_KEY = 'smce_prefs_v1';
   const SMIS_CACHE_KEY = 'smce_smis_cache_v1';
+  const FX_CACHE_KEY = 'smce_fx_cache_v1';
+  const FX_API_URL = 'https://open.er-api.com/v6/latest/CNY';
+  const FX_TTL_MS = 6 * 3600 * 1000;
   const SMIS_MAX_CACHE = 800;
   const ACTION_HEADER = 'x-valve-request-type';
   const DEFAULT_STEAM_FEE = 0.05;
   const DEFAULT_PUBLISHER_FEE = 0.10;
   const COOLDOWN_PRESETS = [7, 8, 14, 30];
   const FEE_EPS = 1e-5;
+
+  const STEAM_CURRENCY_CODES = {
+    1: 'USD', 2: 'GBP', 3: 'EUR', 4: 'CHF', 5: 'RUB', 6: 'PLN', 7: 'BRL',
+    8: 'JPY', 9: 'NOK', 10: 'IDR', 11: 'MYR', 12: 'PHP', 13: 'SGD', 14: 'THB',
+    15: 'VND', 16: 'KRW', 17: 'TRY', 18: 'UAH', 19: 'MXN', 20: 'CAD', 21: 'AUD',
+    22: 'NZD', 23: 'CNY', 24: 'INR', 25: 'CLP', 26: 'PEN', 27: 'COP', 28: 'ZAR',
+    29: 'HKD', 30: 'TWD', 31: 'SAR', 32: 'AED', 34: 'ARS', 35: 'ILS', 37: 'KZT',
+    38: 'KWD', 39: 'QAR', 40: 'CRC', 41: 'UYU',
+  };
+
+  const SYMBOL_TO_CURRENCY = {
+    '$': 'USD', 'US$': 'USD', '€': 'EUR', '£': 'GBP', 'HK$': 'HKD', 'NT$': 'TWD',
+    '₴': 'UAH', '₸': 'KZT', '₽': 'RUB', '₩': 'KRW', 'S$': 'SGD', 'C$': 'CAD', 'A$': 'AUD',
+  };
 
   const SMIS_PLATFORMS = [
     { key: 'buff', label: 'BUFF', sellField: 'buffSellPrice', buyField: 'buffBuyPrice', numField: 'buffSellNum', idField: 'buffId' },
@@ -83,6 +102,16 @@
     if (Number(currencyCfg.eCurrency) === 23) return true;
     const sym = String(currencyCfg.strSymbol || '').trim();
     return (sym === '¥' || sym === '￥' || sym === 'CN¥') && !currencyCfg.bWholeUnitsOnly;
+  }
+
+  function resolveSteamCurrencyCode(currencyCfg) {
+    if (!currencyCfg) return 'USD';
+    const byId = STEAM_CURRENCY_CODES[Number(currencyCfg.eCurrency)];
+    if (byId) return byId;
+    if (isCnyCurrency(currencyCfg)) return 'CNY';
+    const sym = String(currencyCfg.strSymbol || '').trim();
+    if (sym === '¥' && currencyCfg.bWholeUnitsOnly) return 'JPY';
+    return SYMBOL_TO_CURRENCY[sym] || 'USD';
   }
 
   function calcSteamBuyerPrice(sellerNetMinor, publisherFeePct = DEFAULT_PUBLISHER_FEE, steamFeePct = DEFAULT_STEAM_FEE, step = { floor: 1, increment: 1 }) {
@@ -160,6 +189,24 @@
   function formatCnyMajor(amount) {
     if (!Number.isFinite(amount) || amount <= 0) return '--';
     return `¥${amount.toFixed(2)}`;
+  }
+
+  function formatCnyFromWalletMinor(walletMinor, fxCnyPerWallet) {
+    if (!Number.isFinite(walletMinor) || !Number.isFinite(fxCnyPerWallet) || fxCnyPerWallet <= 0) return '--';
+    const val = (walletMinor / 100) * fxCnyPerWallet;
+    const neg = val < 0;
+    const fixed = Math.abs(val).toFixed(2);
+    const [intPart, decPart] = fixed.split('.');
+    const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return `${neg ? '-' : ''}¥${grouped}.${decPart}`;
+  }
+
+  function formatSignedCnyFromWalletMinor(walletMinor, fxCnyPerWallet) {
+    if (!Number.isFinite(walletMinor) || !Number.isFinite(fxCnyPerWallet) || fxCnyPerWallet <= 0) return '--';
+    const core = formatCnyFromWalletMinor(Math.abs(walletMinor), fxCnyPerWallet);
+    if (walletMinor > 0) return `+${core}`;
+    if (walletMinor < 0) return `-${core}`;
+    return core;
   }
 
   function formatSignedMoneyMinor(minor, currencyCfg) {
@@ -348,19 +395,30 @@
   }
 
   /**
-   * 计算人民币（smis.club）与当前 Steam 钱包币种的换算系数（1 钱包主单位 = fx 人民币）。
-   * CNY 钱包恒为 1.0；非 CNY 钱包（如 USD/HKD）用 smis.steamSellCny / Steam实时卖一价反算隐含汇率。
+   * 计算人民币与当前 Steam 钱包币种的换算系数（1 钱包主单位 = fx 人民币）。
+   * 优先级：
+   *   1) CNY 钱包恒为 1.0；
+   *   2) 实时公开汇率表（open.er-api.com，6 小时本地缓存）；
+   *   3) 兜底：挂刀站 smis.steamSellCny / Steam 实时卖一价反算隐含汇率。
    */
-  function resolveFxCnyPerWallet(currencyCfg, smisRecord, steamMinSellMinor) {
-    if (isCnyCurrency(currencyCfg)) return { fx: 1, implied: false };
+  function resolveFxCnyPerWallet(currencyCfg, smisRecord, steamMinSellMinor, fxCache = null) {
+    if (isCnyCurrency(currencyCfg)) return { fx: 1, source: 'native', code: 'CNY', implied: false, updatedAt: null };
+    const code = resolveSteamCurrencyCode(currencyCfg);
+    const ratePerCny = Number(fxCache?.rates?.[code]);
+    if (Number.isFinite(ratePerCny) && ratePerCny > 0) {
+      const fx = 1 / ratePerCny;
+      if (Number.isFinite(fx) && fx >= 0.0001 && fx <= 500) {
+        return { fx, source: 'market', code, implied: false, updatedAt: fxCache.updatedUtc || null };
+      }
+    }
     if (smisRecord?.steamSellCny > 0 && steamMinSellMinor > 0) {
       const steamWalletMajor = steamMinSellMinor / 100;
       const fx = smisRecord.steamSellCny / steamWalletMajor;
-      if (Number.isFinite(fx) && fx >= 0.005 && fx <= 500) {
-        return { fx, implied: true };
+      if (Number.isFinite(fx) && fx >= 0.0001 && fx <= 500) {
+        return { fx, source: 'smis', code, implied: true, updatedAt: smisRecord.updateTime || null };
       }
     }
-    return { fx: null, implied: false };
+    return { fx: null, source: null, code, implied: false, updatedAt: null };
   }
 
   function convertCnyToWalletMinor(cnyAmount, fxCnyPerWallet, step = { floor: 1, increment: 1 }) {
@@ -809,8 +867,11 @@
       calcSteamSellerNet,
       calcBreakevenListing,
       isCnyCurrency,
+      resolveSteamCurrencyCode,
       formatMoneyMinor,
       formatCnyMajor,
+      formatCnyFromWalletMinor,
+      formatSignedCnyFromWalletMinor,
       formatSignedMoneyMinor,
       formatPct,
       formatDiscountRatio,
@@ -851,6 +912,26 @@
   function writeSmisCache(cache) {
     try {
       if (typeof GM_setValue === 'function') GM_setValue(SMIS_CACHE_KEY, cache);
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  function readFxCache() {
+    try {
+      if (typeof GM_getValue === 'function') {
+        const c = GM_getValue(FX_CACHE_KEY, null);
+        if (c && typeof c === 'object' && c.rates && typeof c.rates === 'object') return c;
+      }
+    } catch {
+      /* 忽略 */
+    }
+    return null;
+  }
+
+  function writeFxCache(cache) {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(FX_CACHE_KEY, cache);
     } catch {
       /* 忽略 */
     }
@@ -1043,7 +1124,7 @@
     }
 
     function loadPrefs() {
-      const fallback = { collapsed: false, exitMode: 'sell' };
+      const fallback = { collapsed: false, exitMode: 'sell', displayCurrency: 'cny' };
       try {
         if (typeof GM_getValue === 'function') {
           const saved = GM_getValue(STORAGE_KEY, null);
@@ -1078,11 +1159,15 @@
       cooldownDays: 7,
       userTouchedCooldown: false,
       exitMode: prefs.exitMode === 'instant' ? 'instant' : 'sell',
+      displayCurrency: prefs.displayCurrency === 'native' ? 'native' : 'cny',
       collapsed: Boolean(prefs.collapsed),
       customBuyMinor: null,
+      manualBuyCny: null,
       // 'auto' | 'direct' | 'buyorder' | 'manual' | 'smis:<platKey>'
       buySource: 'auto',
       smisCache: readSmisCache(),
+      fxCache: readFxCache(),
+      fxFetching: false,
       priceHistories: new Map(),
       orderbooks: new Map(),
       descriptions: new Map(),
@@ -1097,6 +1182,65 @@
     let pollTimer = null;
     let pageLoadedAt = 0;
     const origFetch = PAGE_WIN.fetch ? PAGE_WIN.fetch.bind(PAGE_WIN) : null;
+
+    function ensureFxRatesLoaded() {
+      if (isCnyCurrency(state.currencyCfg)) return;
+      if (state.fxCache?.fetchedAt && Date.now() - state.fxCache.fetchedAt < FX_TTL_MS) return;
+      if (state.fxFetching) return;
+      state.fxFetching = true;
+
+      const onSuccess = json => {
+        if (json && json.result === 'success' && json.rates && typeof json.rates === 'object') {
+          const fresh = {
+            fetchedAt: Date.now(),
+            updatedUtc: json.time_last_update_utc || null,
+            rates: json.rates,
+          };
+          state.fxCache = fresh;
+          writeFxCache(fresh);
+          scheduleRender(10);
+        }
+      };
+
+      if (typeof GM_xmlhttpRequest === 'function') {
+        try {
+          GM_xmlhttpRequest({
+            method: 'GET',
+            url: FX_API_URL,
+            timeout: 10000,
+            onload: resp => {
+              state.fxFetching = false;
+              try {
+                if (resp.status === 200 && resp.responseText) onSuccess(JSON.parse(resp.responseText));
+              } catch {
+                /* 忽略 */
+              }
+            },
+            onerror: () => {
+              state.fxFetching = false;
+            },
+            ontimeout: () => {
+              state.fxFetching = false;
+            },
+          });
+          return;
+        } catch {
+          /* 降级到 fetch */
+        }
+      }
+
+      if (origFetch) {
+        origFetch(FX_API_URL)
+          .then(r => (r.ok ? r.json() : null))
+          .then(onSuccess)
+          .catch(() => {})
+          .finally(() => {
+            state.fxFetching = false;
+          });
+      } else {
+        state.fxFetching = false;
+      }
+    }
 
     function markPageLoaded() {
       if (!pageLoadedAt) pageLoadedAt = Date.now();
@@ -1214,6 +1358,7 @@
         state.lastSeenHistBucket = null;
         state.lastSeenDomBucket = null;
         state.customBuyMinor = null;
+        state.manualBuyCny = null;
         state.buySource = 'auto';
         state.userTouchedCooldown = false;
         state.ssrHydrated = false;
@@ -1301,6 +1446,7 @@
       if (isManual) state.manualBucketOverride = bucketId;
       if (changed) {
         state.customBuyMinor = null;
+        state.manualBuyCny = null;
         state.buySource = 'auto';
         if (!state.userTouchedCooldown) {
           const desc = state.descriptions.get(bucketId);
@@ -1821,6 +1967,18 @@
         font-variant-numeric: tabular-nums;
         line-height: 1.25;
         margin-bottom: 3px;
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .col-price-sub {
+        font-size: 11.5px;
+        font-weight: 400;
+        color: #7c858f;
+      }
+      .seg.hidden {
+        display: none;
       }
       .col-net {
         font-size: 11.5px;
@@ -1976,6 +2134,22 @@
       });
       modeSeg.append(sellBtn, instantBtn);
 
+      const curSeg = el('div', { class: 'seg hidden', role: 'group', 'aria-label': '显示币种' });
+      const cnyBtn = el('button', { type: 'button', title: '将所有价格换算为人民币 (CNY) 显示' }, 'CNY');
+      const nativeCurBtn = el('button', { type: 'button', title: '按 Steam 页面原币种显示' }, '$');
+      cnyBtn.addEventListener('click', () => {
+        state.displayCurrency = 'cny';
+        savePrefs({ displayCurrency: 'cny' });
+        ensureFxRatesLoaded();
+        renderPanel();
+      });
+      nativeCurBtn.addEventListener('click', () => {
+        state.displayCurrency = 'native';
+        savePrefs({ displayCurrency: 'native' });
+        renderPanel();
+      });
+      curSeg.append(cnyBtn, nativeCurBtn);
+
       const collapseBtn = el('button', { type: 'button', class: 'collapse-btn', title: '收起 / 展开' }, '▾');
       collapseBtn.addEventListener('click', () => {
         state.collapsed = !state.collapsed;
@@ -1983,7 +2157,7 @@
         renderPanel();
       });
 
-      controls.append(daySeg, modeSeg, collapseBtn);
+      controls.append(daySeg, modeSeg, curSeg, collapseBtn);
       topbar.append(titleGroup, controls);
 
       const body = el('div', { class: 'body' });
@@ -2025,12 +2199,20 @@
       );
 
       priceInput.addEventListener('input', () => {
-        const parsed = parseUserPriceToMinor(priceInput.value, state.currencyCfg);
+        const isCnyInput = curSym.textContent === '¥' && !isCnyCurrency(state.currencyCfg);
+        const parsed = parseUserPriceToMinor(priceInput.value, isCnyInput ? { strDecimalSymbol: '.' } : state.currencyCfg);
         if (parsed && parsed > 0) {
-          state.customBuyMinor = parsed;
+          if (isCnyInput) {
+            state.manualBuyCny = parsed / 100;
+            state.customBuyMinor = null;
+          } else {
+            state.customBuyMinor = parsed;
+            state.manualBuyCny = null;
+          }
           state.buySource = 'manual';
         } else {
           state.customBuyMinor = null;
+          state.manualBuyCny = null;
           state.buySource = 'direct';
         }
         renderPanel({ skipInputSync: true });
@@ -2038,6 +2220,7 @@
 
       btnDirect.addEventListener('click', () => {
         state.customBuyMinor = null;
+        state.manualBuyCny = null;
         state.buySource = 'direct';
         renderPanel();
       });
@@ -2047,6 +2230,7 @@
         const step = getCurrencyStep(state.currencyCfg);
         if (ob?.amtMaxBuyOrder > 0) {
           state.customBuyMinor = Math.round(ob.amtMaxBuyOrder) + step.increment;
+          state.manualBuyCny = null;
           state.buySource = 'buyorder';
           renderPanel();
         }
@@ -2085,11 +2269,14 @@
         const label = el('span', { class: 'col-label' }, defaultLabel);
         const chg = el('span', { class: 'col-chg' }, '--');
         head.append(label, chg);
-        const price = el('div', { class: 'col-price' }, '--');
+        const price = el('div', { class: 'col-price' });
+        const priceMain = el('span', { class: 'col-price-main' }, '--');
+        const priceSub = el('span', { class: 'col-price-sub' });
+        price.append(priceMain, priceSub);
         const net = el('div', { class: 'col-net' }, '--');
         col.append(head, price, net);
         grid.appendChild(col);
-        return { col, label, chg, price, net };
+        return { col, label, chg, price, priceMain, priceSub, net };
       };
       const cols = {
         p25: makeCol('p25', '保守 (P25)', false),
@@ -2132,6 +2319,9 @@
         dayButtons,
         sellBtn,
         instantBtn,
+        curSeg,
+        cnyBtn,
+        nativeCurBtn,
         collapseBtn,
         smisRow,
         smisPlatsWrap,
@@ -2265,6 +2455,9 @@
         dayButtons,
         sellBtn,
         instantBtn,
+        curSeg,
+        cnyBtn,
+        nativeCurBtn,
         collapseBtn,
         smisRow,
         smisPlatsWrap,
@@ -2318,7 +2511,8 @@
         strThousandsSeparator: ',',
       };
       const step = getCurrencyStep(cur);
-      curSym.textContent = cur.strSymbol || '$';
+      const nativeIsCny = isCnyCurrency(cur);
+      if (!nativeIsCny) ensureFxRatesLoaded();
 
       // 查找挂刀行情站缓存记录
       const smisRec = findSmisRecord(state.smisCache, state.activeBucketId, activeBucket?.localized_name);
@@ -2330,7 +2524,24 @@
           : activeBucket?.min_price
             ? Number(activeBucket.min_price)
             : null;
-      const fxInfo = smisRec ? resolveFxCnyPerWallet(cur, smisRec, rawMinSellMinor) : { fx: null, implied: false };
+      const fxInfo = resolveFxCnyPerWallet(cur, smisRec, rawMinSellMinor, state.fxCache);
+      const useCnyDisplay = !nativeIsCny && state.displayCurrency === 'cny' && Number(fxInfo.fx) > 0;
+
+      // 顶栏 CNY / 原币切换开关（仅非人民币 Steam 账号且拿到汇率时展示）
+      if (!nativeIsCny && fxInfo.fx > 0) {
+        curSeg.classList.remove('hidden');
+        nativeCurBtn.textContent = cur.strSymbol || fxInfo.code || '原币';
+        cnyBtn.setAttribute('data-active', String(useCnyDisplay));
+        nativeCurBtn.setAttribute('data-active', String(!useCnyDisplay));
+      } else {
+        curSeg.classList.add('hidden');
+      }
+
+      curSym.textContent = useCnyDisplay ? '¥' : cur.strSymbol || '$';
+
+      const fmtMoney = minor => (useCnyDisplay ? formatCnyFromWalletMinor(minor, fxInfo.fx) : formatMoneyMinor(minor, cur));
+      const fmtSigned = minor =>
+        useCnyDisplay ? formatSignedCnyFromWalletMinor(minor, fxInfo.fx) : formatSignedMoneyMinor(minor, cur);
 
       // 决定生效的买入价与来源：首次命中 smis 缓存且用户未手动指定 Steam 直购/求购时，自动选用最低外网平台价
       let activeSmisPlat = null;
@@ -2345,6 +2556,9 @@
           activeSmisPlat = smisPlats.find(p => p.key === wantedKey) || smisPlats[0];
           effectiveBuyMinor = convertCnyToWalletMinor(activeSmisPlat.sellCny, fxInfo.fx, step);
         }
+      }
+      if (state.buySource === 'manual' && state.manualBuyCny > 0 && fxInfo.fx) {
+        effectiveBuyMinor = convertCnyToWalletMinor(state.manualBuyCny, fxInfo.fx, step);
       }
 
       const isExternalBuy = Boolean(activeSmisPlat);
@@ -2370,14 +2584,15 @@
           const tipParts = [`${plat.label} 在售价：${formatCnyMajor(plat.sellCny)}`];
           if (plat.num != null) tipParts.push(`在售 ${plat.num} 件`);
           if (plat.buyCny != null) tipParts.push(`求购 ${formatCnyMajor(plat.buyCny)}`);
-          if (fxInfo.implied && fxInfo.fx) {
+          if (!nativeIsCny && fxInfo.fx) {
             const converted = convertCnyToWalletMinor(plat.sellCny, fxInfo.fx, step);
-            tipParts.push(`按 Steam 参考价折算 ≈ ${formatMoneyMinor(converted, cur)}（1${cur.strSymbol} ≈ ¥${fxInfo.fx.toFixed(2)}）`);
+            tipParts.push(`折合原币 ≈ ${formatMoneyMinor(converted, cur)}`);
           }
           btn.title = tipParts.join(' · ');
           btn.addEventListener('click', () => {
             state.buySource = `smis:${plat.key}`;
             state.customBuyMinor = null;
+            state.manualBuyCny = null;
             renderPanel();
           });
           smisPlatsWrap.appendChild(btn);
@@ -2419,7 +2634,6 @@
         currencyCfg: cur,
       });
 
-      // 手动输入低价时也自动切为折率视图，方便没查挂刀站时直接手填 BUFF 价试算
       const showRatioMode =
         isExternalBuy ||
         (state.buySource === 'manual' && est.activeBuyMinor && est.minSellMinor && est.activeBuyMinor < est.minSellMinor * 0.88);
@@ -2427,7 +2641,17 @@
       // 同步买入价输入框
       const isInputFocused = uiRefs.host.shadowRoot?.activeElement === priceInput;
       if (!opts.skipInputSync && !isInputFocused) {
-        if (est.activeBuyMinor) {
+        if (useCnyDisplay) {
+          if (activeSmisPlat) {
+            priceInput.value = activeSmisPlat.sellCny.toFixed(2);
+          } else if (state.buySource === 'manual' && state.manualBuyCny > 0) {
+            priceInput.value = state.manualBuyCny.toFixed(2);
+          } else if (est.activeBuyMinor) {
+            priceInput.value = ((est.activeBuyMinor / 100) * fxInfo.fx).toFixed(2);
+          } else {
+            priceInput.value = '';
+          }
+        } else if (est.activeBuyMinor) {
           priceInput.value = cur.bWholeUnitsOnly
             ? String(Math.round(est.activeBuyMinor / 100))
             : (est.activeBuyMinor / 100).toFixed(2);
@@ -2439,7 +2663,10 @@
       // Steam 快捷买入按钮
       if (est.minSellMinor) {
         btnDirect.classList.remove('hidden');
-        btnDirect.textContent = `直购 ${formatMoneyMinor(est.minSellMinor, cur)}`;
+        btnDirect.textContent = `直购 ${fmtMoney(est.minSellMinor)}`;
+        btnDirect.title = useCnyDisplay
+          ? `Steam 最低在售价 ${formatMoneyMinor(est.minSellMinor, cur)} ≈ ${fmtMoney(est.minSellMinor)}`
+          : '按当前 Steam 最低在售价买入';
         btnDirect.setAttribute('data-active', String(!isExternalBuy && (state.buySource === 'direct' || state.buySource === 'auto')));
       } else {
         btnDirect.classList.add('hidden');
@@ -2447,13 +2674,16 @@
 
       if (est.quickBuyOrderMinor) {
         btnBuyOrder.classList.remove('hidden');
-        btnBuyOrder.textContent = `求购 ${formatMoneyMinor(est.quickBuyOrderMinor, cur)}`;
+        btnBuyOrder.textContent = `求购 ${fmtMoney(est.quickBuyOrderMinor)}`;
+        btnBuyOrder.title = useCnyDisplay
+          ? `Steam 最高求购 + 1 档 ${formatMoneyMinor(est.quickBuyOrderMinor, cur)} ≈ ${fmtMoney(est.quickBuyOrderMinor)}`
+          : '按当前 Steam 最高求购价 + 1 档挂单买入';
         btnBuyOrder.setAttribute('data-active', String(state.buySource === 'buyorder'));
       } else {
         btnBuyOrder.classList.add('hidden');
       }
 
-      // 右侧核心指标栏：挂刀模式显示「静态折率 + 保本挂单 + 日均成交」；Steam 自倒显示「保本挂单 + 历史回本率 + 日均成交」
+      // 右侧核心指标栏
       m1Val.className = 'v';
       m2Val.className = 'v';
       if (showRatioMode) {
@@ -2461,7 +2691,7 @@
         if (est.staticRatio != null) {
           m1Val.textContent = formatDiscountRatio(est.staticRatio);
           m1Val.classList.add(ratioMetricClass(est.staticRatio));
-          m1Wrap.title = `按当前基准价 ${formatMoneyMinor(est.exitAnchorMinor, cur)} 立即出售并扣除 Steam 手续费的理论静态挂刀折率`;
+          m1Wrap.title = `按当前基准价 ${fmtMoney(est.exitAnchorMinor)}（${formatMoneyMinor(est.exitAnchorMinor, cur)}）立即出售并扣除 Steam 手续费的理论静态挂刀折率`;
         } else {
           m1Val.textContent = '--';
           m1Wrap.title = '';
@@ -2469,8 +2699,10 @@
 
         m2Key.textContent = '保本挂单';
         if (est.breakeven && est.breakeven.buyerPays > 0) {
-          m2Val.textContent = formatMoneyMinor(est.breakeven.buyerPays, cur);
-          m2Wrap.title = `挂单 ${formatMoneyMinor(est.breakeven.buyerPays, cur)} 扣税后净到手恰好等于买入价（1.00 折保本线）`;
+          m2Val.textContent = fmtMoney(est.breakeven.buyerPays);
+          m2Wrap.title = useCnyDisplay
+            ? `Steam 挂单 ${formatMoneyMinor(est.breakeven.buyerPays, cur)}（约 ${fmtMoney(est.breakeven.buyerPays)}）扣税后净到手恰好等于买入价（1.00 折保本线）`
+            : `挂单 ${formatMoneyMinor(est.breakeven.buyerPays, cur)} 扣税后净到手恰好等于买入价（1.00 折保本线）`;
         } else {
           m2Val.textContent = '--';
           m2Wrap.title = '';
@@ -2478,10 +2710,11 @@
       } else {
         m1Key.textContent = '保本挂单';
         if (est.breakeven && est.breakeven.buyerPays > 0) {
-          m1Val.textContent = `${formatMoneyMinor(est.breakeven.buyerPays, cur)} (${formatPct(est.breakevenGainPct, true)})`;
+          m1Val.textContent = `${fmtMoney(est.breakeven.buyerPays)} (${formatPct(est.breakevenGainPct, true)})`;
+          const nativeBeNote = useCnyDisplay ? `（Steam 原币 ${formatMoneyMinor(est.breakeven.buyerPays, cur)}）` : '';
           m1Wrap.title =
             `按 Steam ${Math.round(est.steamFeePct * 100)}% + 游戏 ${Math.round(est.publisherFeePct * 100)}% 手续费计算：` +
-            `挂单 ${formatMoneyMinor(est.breakeven.buyerPays, cur)} → 扣税 ${formatMoneyMinor(est.breakeven.steamFee + est.breakeven.publisherFee, cur)} → 净到手 ${formatMoneyMinor(est.breakeven.sellerNet, cur)}`;
+            `挂单 ${fmtMoney(est.breakeven.buyerPays)}${nativeBeNote} → 扣税 ${fmtMoney(est.breakeven.steamFee + est.breakeven.publisherFee)} → 净到手 ${fmtMoney(est.breakeven.sellerNet)}`;
         } else {
           m1Val.textContent = '--';
           m1Wrap.title = '';
@@ -2514,16 +2747,17 @@
       // 折叠态单行摘要
       if (est.scenarios) {
         const s50 = est.scenarios.p50;
+        const nativeTag = useCnyDisplay ? ` (${formatMoneyMinor(s50.listMinor, cur)})` : '';
         if (showRatioMode && s50.discountRatio != null) {
-          const srcText = activeSmisPlat ? `${activeSmisPlat.label} ${formatCnyMajor(activeSmisPlat.sellCny)}` : `买入 ${formatMoneyMinor(est.activeBuyMinor, cur)}`;
-          collapsedSummary.textContent = `${srcText} → ${est.cooldownDays}天后中性 ${formatMoneyMinor(s50.listMinor, cur)} · 到手 ${formatMoneyMinor(s50.netMinor, cur)} (${formatDiscountRatio(s50.discountRatio)})`;
+          const srcText = activeSmisPlat ? `${activeSmisPlat.label} ${formatCnyMajor(activeSmisPlat.sellCny)}` : `买入 ${fmtMoney(est.activeBuyMinor)}`;
+          collapsedSummary.textContent = `${srcText} → ${est.cooldownDays}天后中性 ${fmtMoney(s50.listMinor)}${nativeTag} · 到手 ${fmtMoney(s50.netMinor)} (${formatDiscountRatio(s50.discountRatio)})`;
         } else {
-          collapsedSummary.textContent = `${est.cooldownDays}天后中性 ${formatMoneyMinor(s50.listMinor, cur)} · 到手 ${formatMoneyMinor(s50.netMinor, cur)} (${formatPct(s50.profitPct, true)}) · 保本 ${formatMoneyMinor(est.breakeven?.buyerPays, cur)}`;
+          collapsedSummary.textContent = `${est.cooldownDays}天后中性 ${fmtMoney(s50.listMinor)}${nativeTag} · 到手 ${fmtMoney(s50.netMinor)} (${formatPct(s50.profitPct, true)}) · 保本 ${fmtMoney(est.breakeven?.buyerPays)}`;
         }
       } else if (state.loadingBucket) {
         collapsedSummary.textContent = '正在加载行情数据…';
       } else {
-        collapsedSummary.textContent = `样本不足 · 保本 ${formatMoneyMinor(est.breakeven?.buyerPays, cur)}`;
+        collapsedSummary.textContent = `样本不足 · 保本 ${fmtMoney(est.breakeven?.buyerPays)}`;
       }
 
       // 三档预估
@@ -2542,10 +2776,17 @@
         const renderCol = (key, sc) => {
           const ref = cols[key];
           ref.chg.textContent = formatPct(sc.returnPct, true);
-          ref.price.textContent = formatMoneyMinor(sc.listMinor, cur);
+          ref.priceMain.textContent = fmtMoney(sc.listMinor);
+          if (useCnyDisplay) {
+            ref.priceSub.textContent = formatMoneyMinor(sc.listMinor, cur);
+            ref.priceSub.style.display = '';
+          } else {
+            ref.priceSub.textContent = '';
+            ref.priceSub.style.display = 'none';
+          }
           ref.net.textContent = '';
 
-          const netLabel = el('span', {}, `到手 ${formatMoneyMinor(sc.netMinor, cur)}`);
+          const netLabel = el('span', {}, `到手 ${fmtMoney(sc.netMinor)}`);
           ref.net.appendChild(netLabel);
 
           if (showRatioMode && sc.discountRatio != null) {
@@ -2557,16 +2798,19 @@
             const pnlSpan = el(
               'span',
               { class: cls },
-              ` (${formatSignedMoneyMinor(sc.profitMinor, cur)} / ${formatPct(sc.profitPct, true)})`,
+              ` (${fmtSigned(sc.profitMinor)} / ${formatPct(sc.profitPct, true)})`,
             );
             ref.net.appendChild(pnlSpan);
           }
 
+          const origNote = useCnyDisplay
+            ? `（原币挂单 ${formatMoneyMinor(sc.listMinor, cur)} → 净到手 ${formatMoneyMinor(sc.netMinor, cur)}）`
+            : '';
           const tip = [
-            `${sc.label}：预估挂单 ${formatMoneyMinor(sc.listMinor, cur)}，扣税 ${formatMoneyMinor(sc.steamFee + sc.publisherFee, cur)} 后净到手 ${formatMoneyMinor(sc.netMinor, cur)}`,
+            `${sc.label}：预估挂单 ${fmtMoney(sc.listMinor)}，扣税 ${fmtMoney(sc.steamFee + sc.publisherFee)} 后净到手 ${fmtMoney(sc.netMinor)}${origNote}`,
           ];
           if (sc.discountRatio != null) {
-            tip.push(`对应挂刀折率：${sc.discountRatio.toFixed(3)} 折（净增 Steam 余额 ${formatSignedMoneyMinor(sc.profitMinor, cur)}）`);
+            tip.push(`对应挂刀折率：${sc.discountRatio.toFixed(3)} 折（净增 Steam 余额 ${fmtSigned(sc.profitMinor)}）`);
           }
           ref.col.title = tip.join('\n');
         };
@@ -2583,8 +2827,8 @@
         const span = Math.max(1, p90 - p10);
         const pctPos = v => Math.max(0, Math.min(100, ((v - p10) / span) * 100));
 
-        rangeLeft.textContent = `P10 ${formatMoneyMinor(p10, cur)}`;
-        rangeRight.textContent = `P90 ${formatMoneyMinor(p90, cur)}`;
+        rangeLeft.textContent = `P10 ${fmtMoney(p10)}`;
+        rangeRight.textContent = `P90 ${fmtMoney(p90)}`;
         rangeIqr.style.left = `${pctPos(p25)}%`;
         rangeIqr.style.width = `${Math.max(2, pctPos(p75) - pctPos(p25))}%`;
         rangeP50.style.left = `${pctPos(p50)}%`;
@@ -2594,7 +2838,9 @@
           const rawBe = ((est.breakeven.buyerPays - p10) / span) * 100;
           rangeBe.style.left = `${Math.max(0, Math.min(100, rawBe))}%`;
           rangeBe.classList.toggle('clamped-right', rawBe > 100);
-          rangeBe.title = `保本挂单线：${formatMoneyMinor(est.breakeven.buyerPays, cur)}`;
+          rangeBe.title = useCnyDisplay
+            ? `保本挂单线：${fmtMoney(est.breakeven.buyerPays)}（Steam 原币 ${formatMoneyMinor(est.breakeven.buyerPays, cur)}）`
+            : `保本挂单线：${formatMoneyMinor(est.breakeven.buyerPays, cur)}`;
         } else {
           rangeBe.style.display = 'none';
         }
@@ -2605,7 +2851,13 @@
       if (est.askDiverged) warnings.push('卖一偏离近期成交');
       if (est.spreadRatio != null && est.spreadRatio >= 0.15) warnings.push(`价差 ${(est.spreadRatio * 100).toFixed(0)}%`);
       if (est.exitMode === 'instant' && est.maxBuyMinor) warnings.push('按求购折算');
-      if (isExternalBuy && fxInfo.implied && fxInfo.fx) warnings.push(`1${cur.strSymbol}≈¥${fxInfo.fx.toFixed(2)}`);
+      if (!nativeIsCny && fxInfo.fx && (useCnyDisplay || isExternalBuy)) {
+        const unitLabel = cur.strSymbol || fxInfo.code || '';
+        const fxTag = fxInfo.fx < 0.1
+          ? `100${unitLabel}≈¥${(fxInfo.fx * 100).toFixed(2)}`
+          : `1${unitLabel}≈¥${fxInfo.fx.toFixed(2)}`;
+        warnings.push(fxTag);
+      }
       metaWarn.textContent = warnings.join(' · ');
       metaWarn.style.display = warnings.length ? '' : 'none';
 
@@ -2617,11 +2869,15 @@
         `估算口径：基于该物品 ${winLabel} 指数加权真实持仓 ${est.cooldownDays} 天涨跌幅分位数`,
         `手续费：Steam ${Math.round(est.steamFeePct * 100)}% + 游戏 ${Math.round(est.publisherFeePct * 100)}%`,
       ];
-      if (est.vwap7dMinor) tipLines.push(`近 7 天成交均价：${formatMoneyMinor(est.vwap7dMinor, cur)}`);
-      if (est.vwap30dMinor) tipLines.push(`近 30 天成交均价：${formatMoneyMinor(est.vwap30dMinor, cur)}`);
+      if (!nativeIsCny && fxInfo.fx) {
+        const srcName = fxInfo.source === 'market' ? 'open.er-api.com 实时汇率' : '挂刀站 Steam 售价参考折算';
+        tipLines.push(`汇率换算：1 ${fxInfo.code} = ¥${fxInfo.fx.toFixed(4)}（${srcName}${fxInfo.updatedAt ? `，${fxInfo.updatedAt}` : ''}）`);
+      }
+      if (est.vwap7dMinor) tipLines.push(`近 7 天成交均价：${fmtMoney(est.vwap7dMinor)}`);
+      if (est.vwap30dMinor) tipLines.push(`近 30 天成交均价：${fmtMoney(est.vwap30dMinor)}`);
       if (est.spreadRatio != null) {
         tipLines.push(
-          `当前盘口：卖一 ${formatMoneyMinor(est.minSellMinor, cur)} / 买一 ${formatMoneyMinor(est.maxBuyMinor, cur)}（价差 ${(est.spreadRatio * 100).toFixed(1)}%）`,
+          `当前盘口：卖一 ${fmtMoney(est.minSellMinor)} / 买一 ${fmtMoney(est.maxBuyMinor)}（价差 ${(est.spreadRatio * 100).toFixed(1)}%）`,
         );
       }
       metaText.title = tipLines.join('\n');
@@ -2718,6 +2974,7 @@
         });
         GM_registerMenuCommand('重置买入价为默认', () => {
           state.customBuyMinor = null;
+          state.manualBuyCny = null;
           state.buySource = 'auto';
           renderPanel();
         });

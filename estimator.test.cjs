@@ -13,10 +13,12 @@ test('油猴头部元信息完整且包含跨机自动更新地址', () => {
   const src = fs.readFileSync(SCRIPT_PATH, 'utf8');
   assert.match(src, /@name\s+Steam 市场冷却后出手价预估/);
   assert.match(src, /@namespace\s+chase\.steam-market-cooldown-estimator/);
-  assert.match(src, /@version\s+0\.2\.0/);
+  assert.match(src, /@version\s+0\.3\.0/);
   assert.match(src, /@match\s+https:\/\/steamcommunity\.com\/market\/listings\/\*\/\*/);
   assert.match(src, /@match\s+https:\/\/smis\.club\/\*/);
   assert.match(src, /@grant\s+GM_addValueChangeListener/);
+  assert.match(src, /@grant\s+GM_xmlhttpRequest/);
+  assert.match(src, /@connect\s+open\.er-api\.com/);
   assert.match(
     src,
     /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/chasezhang1999\/steam-market-cooldown-estimator\/main\/steam-market-cooldown-estimator\.user\.js/,
@@ -335,12 +337,28 @@ test('挂刀折率计算与跨币种汇率换算（CNY 直算 + USD 隐含汇率
   assert.equal(fxCny.implied, false);
   assert.equal(api.convertCnyToWalletMinor(53.5, fxCny.fx), 5350);
 
-  // USD 钱包：$11.15 对应 ¥80.80 -> 汇率 ≈ 7.2466，¥53.50 -> $7.38
-  const fxUsd = api.resolveFxCnyPerWallet(usdCfg, smisRec, 1115);
+  // 挂刀站隐含汇率兜底（无实时汇率表时）
+  const fxUsd = api.resolveFxCnyPerWallet(usdCfg, smisRec, 1115, null);
+  assert.equal(fxUsd.source, 'smis');
   assert.equal(fxUsd.implied, true);
   assert.ok(Math.abs(fxUsd.fx - 80.8 / 11.15) < 1e-6);
   const buyUsdMinor = api.convertCnyToWalletMinor(53.5, fxUsd.fx);
   assert.equal(buyUsdMinor, 738);
+
+  // 实时汇率表优先（open.er-api.com 格式：rates[code] = 1 CNY 对应外币数）
+  const fxCache = { rates: { USD: 1 / 6.6734, HKD: 1 / 0.8519, JPY: 1 / 0.0415, UAH: 1 / 0.1472 }, updatedUtc: 'Fri, 04 Dec 2026' };
+  const fxMarketUsd = api.resolveFxCnyPerWallet(usdCfg, smisRec, 1115, fxCache);
+  assert.equal(fxMarketUsd.source, 'market');
+  assert.equal(fxMarketUsd.code, 'USD');
+  assert.ok(Math.abs(fxMarketUsd.fx - 6.6734) < 1e-4);
+
+  const hkdCfg = { eCurrency: 29, strSymbol: 'HK$', bWholeUnitsOnly: false };
+  const jpyCfg = { eCurrency: 8, strSymbol: '¥', bWholeUnitsOnly: true };
+  assert.equal(api.resolveSteamCurrencyCode(hkdCfg), 'HKD');
+  assert.equal(api.resolveSteamCurrencyCode(jpyCfg), 'JPY');
+  assert.equal(api.isCnyCurrency(jpyCfg), false);
+  assert.equal(api.formatCnyFromWalletMinor(1115, 6.6734), '¥74.41');
+  assert.equal(api.formatSignedCnyFromWalletMinor(-176, 6.6734), '-¥11.75');
 
   // 挂刀折率在 CNY 和 USD 钱包下应高度一致（均为 ~0.761 折）
   const baseDay = 20500;
